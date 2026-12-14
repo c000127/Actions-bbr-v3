@@ -116,8 +116,17 @@ class BuildProfilesTest(unittest.TestCase):
         start = text.index("          for required in ", text.index("# These are product guarantees"))
         end = text.index("          done", start) + len("          done")
         check = "\n".join(line[10:] for line in text[start:end].splitlines())
-        required = ['CONFIG_TCP_CONG_BBR=y', 'CONFIG_DEFAULT_TCP_CONG="bbr"', 'CONFIG_NET_SCH_FQ=y',
-                    'CONFIG_DEFAULT_NET_SCH="fq"', 'CONFIG_DEBUG_INFO_BTF=y']
+        required = [
+            'CONFIG_TCP_CONG_BBR=y',
+            'CONFIG_TCP_CONG_CUBIC=y',
+            'CONFIG_DEFAULT_TCP_CONG="bbr"',
+            'CONFIG_NET_SCH_FQ=y',
+            'CONFIG_DEFAULT_NET_SCH="fq"',
+            'CONFIG_VIRTIO_NET=y',
+            'CONFIG_INET_TCP_DIAG=y',
+            'CONFIG_CGROUP_BPF=y',
+            'CONFIG_DEBUG_INFO_BTF=y',
+        ]
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / ".config"
             config.write_text("\n".join(required) + "\n")

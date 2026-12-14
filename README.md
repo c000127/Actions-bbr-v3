@@ -20,13 +20,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/c000127/Actions-bbr-v3/main/
 
 | 配置项 | 值 | 说明 |
 |---|---|---|
-| 拥塞控制 | BBR v3（内置，默认） | Google 第三代 BBR |
-| 队列 | fq | BBR 最佳搭配 |
+| 拥塞控制 | BBR v3（内置默认）+ CUBIC + Reno | BBRv3 默认，同时内置 CUBIC/Reno 便于逐路由或 ECMP 乱序链路回退 |
+| 队列 | fq（默认）+ fq_codel | BBR 最佳搭配 |
+| 虚拟化/网络 | virtio_net / tun / inet_tcp_diag / cls_bpf / act_bpf 内置 | 消除 KVM 启动期模块竞态，完整支持 eBPF `struct_ops` 与 `ss -tinm` |
 | 定时器 | NO_HZ_IDLE | VPS 低开销 |
 | 抢占 | PREEMPT_LAZY | 平衡延迟和吞吐 |
 | 时钟 | HZ=250 | VPS 最佳平衡 |
 | 压缩 | ZSTD | 内核 + 模块均使用 |
-| eBPF | BTF 已启用 | CO-RE 支持 |
+| eBPF | BTF 已启用 | CO-RE 与 `struct_ops`（含 Skyline Speeder）支持 |
 | 精简 | 禁用 ~30 个驱动 | 声卡、显卡、WiFi、蓝牙等 |
 
 ## 构建流程
@@ -39,19 +40,54 @@ XanMod GitLab → GitHub Actions → GCC 16 + ccache → VPS config → .deb →
 `optimize-config.ps1` 是单独运行的配置优化工具，不是构建工作流的必经步骤。
 `CompatibilityTest.yml` 用于测试 Google BBRv3 源码与 mainline、stable 内核的兼容性。
 
-## 实验性激进版
+## 实验性激进版（v2：晚高峰零膨胀保底）
 
-激进版是独立的 x86_64 内核：使用 `x86-64-aggressive.config`，构建时在 XanMod 自带的 BBRv3 源码上应用以下参数：
+激进版是独立的 x86_64 内核：使用 `x86-64-aggressive.config`，构建时在 XanMod 自带的 BBRv3 源码上应用以下参数。
+相比 v1（`CRUISE 1.2×` 会在干净国际链路上制造 +23～102ms 稳态排队膨胀），v2 保持 `STARTUP=2.77×` 与 `PROBE_BW CRUISE=1.0×` 零膨胀，只定向放宽丢包容忍与丢包后恢复速率，从而同时兼顾**晚高峰直连抗随机丢包**与**国际中转干净链路低延迟**：
 
-| 参数 | 标准版 | 激进版 |
-|---|---|---|
-| STARTUP 发送速率增益 | 约 2.77× | 3.0× |
-| PROBE_BW 巡航增益 | 1.0× | 约 1.2× |
-| BBR 内部丢包阈值 | 2% | 25% |
-| 因丢包提前退出 STARTUP | 启用 | 禁用 |
+| 参数 | 标准版 | 激进版 v2（零膨胀） | 作用说明 |
+|---|---|---|---|
+| STARTUP 发送速率增益 | 2.77× | 2.77×（保持） | 避免干净链路启动期过冲 |
+| PROBE_BW 巡航增益 (CRUISE) | 1.0× | 1.0×（保持） | **消除干净链路稳态队列膨胀** |
+| BBR 内部丢包阈值 (`loss_thresh`) | 2% | 25% | 抵抗 5–15% 晚高峰非拥塞随机/监管丢包 |
+| 因丢包提前退出 STARTUP (`full_loss_cnt`) | 6 | 0（禁用） | 避免启动期随机丢包过早截断带宽探测 |
+| 丢包降幅 (`beta`) | 30% | 15% | 触发高丢包时温和回调而非骤降 |
+| 预留裕度 (`inflight_headroom`) | 15% | 10% | 减少丢包后的保守带宽浪费 |
+| 丢包后带宽重探测周期 (`probe_base` / `max_rounds`) | 2s / 63r | 1s / 32r | 晚高峰微突发丢包后 2× 更快恢复满速 |
+| 单包 TLP 探测降速 (`loss_probe_recovery`) | true | false | 忽略偶发尾包超时误降速 |
 
-25% 是 BBR 内部判断采样的阈值，**不是**保证网络可以承受的物理丢包率。ECN 和其他丢包恢复机制仍保留；
-激进参数可能增加重传、排队延迟和对共享链路上其他流量的影响，不保证高丢包场景一定更快。
+Linux `7.3.6-xanmod1` 隔离 `netns`（100 Mbps，单流 10s）同场对照实测：
+
+| 场景 | 标准 BBRv3 | 旧激进 v1 (`CRUISE 1.2×`) | 新激进 v2 (`CRUISE 1.0×`) |
+|---|---|---|---|
+| 干净链路 50ms RTT | 92.39 Mbps · 78.0ms | 92.54 Mbps · 100.6ms (+23ms 膨胀) | **92.28 Mbps · 67.5ms · 0 重传** |
+| 干净链路 150ms RTT | 85.83 Mbps · 187.7ms | 86.30 Mbps · 289.4ms (+102ms 膨胀) | **85.94 Mbps · 213.2ms · 0 重传** |
+| 晚高峰 5% 数据 / 1% ACK 丢包 | 13.25 Mbps | 78.23 Mbps (56.8ms) | **75.11 Mbps (51.7ms)** |
+| 晚高峰 10% 数据 / 2% ACK 丢包 | 4.59 Mbps | 42.04 Mbps | **58.62 Mbps (+12.8×)** |
+| 晚高峰 15% 数据 / 3% ACK 丢包 | 2.82 Mbps | 42.25 Mbps (6388 retr) | **36.93 Mbps (5634 retr)** |
+| CN2 25% 乱序 + 1% 丢包 | 32.37 Mbps | 45.83 Mbps | **60.13 Mbps (+86%)** |
+
+25% 是 BBR 内部判断采样的阈值，**不是**保证网络可以承受的物理丢包率。ECN 和其他丢包恢复机制仍保留。
+
+## 通用网络保底优化（`scripts/vps-net-tune.sh`）
+
+仅装内核不等于开箱即最优：不同 VPS 存在 460MB 小内存 `8M` 缓冲 OOM、默认 `fq flow_limit 100p` 丢包、`tcp_slow_start_after_idle=1` 窗口塌缩、`udp_rmem_min=4096` 丢包、多核单队列 VirtIO 未开 RPS、以及 `systemd-networkd`/IPv6 RA 静默冲掉 `initcwnd 32` 等共性问题。
+
+本项目内置硬件/内存自适应、冲突安全且可一键回滚的底层保底优化工具（可在 `install.sh` 菜单 **9** 调用，或直接运行）：
+
+```bash
+# 应用/更新通用网络保底优化（按 RAM 分 4 档 S/M/L/XL，自动保留 Skyline 与用户锁定的 CC）
+sudo bash scripts/vps-net-tune.sh apply
+# 审计当前 NIC / Qdisc / Sysctl / 路由漂移（有漂移时返回码 2）
+sudo bash scripts/vps-net-tune.sh audit
+# 完整回滚并恢复原系统配置
+sudo bash scripts/vps-net-tune.sh rollback
+```
+
+- **NIC 层**：当 `CPU 数 > RX 队列数` 时自动启用 RPS/RFS，保护 `txqueuelen >= 1000` 并保守检查 ring buffer。
+- **Qdisc 层**：多队列网卡保留 `mq` 并逐子队列配置高 BDP `fq`（按内存分级 `flow_limit 2048–8192`）；单队列网卡替换旧 `htb`/低 `flow_limit` 为纯 `fq`（绝不触碰 `clsact`）。
+- **Sysctl 层**：按内存分级配置缓冲，统一启用 `tcp_slow_start_after_idle=0`、`tcp_thin_linear_timeouts=1`、`tcp_no_metrics_save=1`、`tcp_mtu_probing=1`、`tcp_ecn=2`、`tcp_fastopen=1027`、`tcp_notsent_lowat`（256K/512K）、`udp_rmem_min/udp_wmem_min=16384`；检测到 Skyline Speeder 或用户在其他 `sysctl.d` 锁定的非 BBR 算法（如 `reno`）时自动保留。
+- **路由防漂移层**：对使用 nexthop 对象的 IPv6 RA 路由保留 `nhid` 原位替换（剥离 `via`/`dev`/`expires`/`hoplimit` 瞬态字段，避免产生重复默认路由），自动兼容多默认路由与 ECMP 多路径，为默认 IPv4/IPv6 路由设置 `initcwnd 32 initrwnd 32`，并通过 `xanmod-net-tune.service` + 5 分钟轻量 `xanmod-net-tune.timer` + `if-up.d` 钩子防止 DHCP/RA 刷新覆写；支持 `/etc/xanmod-bbr/routes.conf` 声明逐跳路由（如中转到落地机 `congctl bbr rto_min 50ms`）。
 
 GitHub Actions 的“检查上游并构建两个 BBRv3 内核”每 6 小时检查一次 XanMod 上游，
 新版本会固定使用同一个上游标签和提交并并行构建标准版和激进版。Release 的构建记录包含上游与项目提交、
@@ -137,6 +173,7 @@ sudo grub-editenv - list
 
 ```bash
 bash tests/installer_test.sh
+bash tests/test_vps_net_tune.sh
 python3 tests/compatibility_workflow_test.py
 python3 tests/test_aggressive_profile.py
 python3 tests/test_build_profiles.py

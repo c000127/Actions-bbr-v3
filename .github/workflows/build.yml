@@ -440,13 +440,29 @@ jobs:
           # 确保微码加载已启用（7.0 合并了 Intel/AMD 为统一 MICROCODE 选项）
           scripts/config --enable MICROCODE
 
-          # === BBRv3 拥塞控制（XanMod 已内置，确保设为默认）===
+          # === BBRv3 + CUBIC 拥塞控制（BBRv3 默认，CUBIC/Reno 内置以便逐路由/回退选择）===
           scripts/config --enable TCP_CONG_BBR
+          scripts/config --enable TCP_CONG_CUBIC
           scripts/config --enable DEFAULT_BBR
           scripts/config --set-str DEFAULT_TCP_CONG bbr
           scripts/config --enable NET_SCH_FQ
+          scripts/config --enable NET_SCH_FQ_CODEL
           scripts/config --enable DEFAULT_FQ
           scripts/config --set-str DEFAULT_NET_SCH fq
+          # VPS 核心虚拟网卡/隧道/eBPF TC/socket 诊断内置，避免启动阶段模块竞态
+          # （先内置 VIRTIO/VIRTIO_PCI/FAILOVER 依赖链，确保 x86_64 与 arm64 olddefconfig 均保持 VIRTIO_NET=y）
+          scripts/config --enable VIRTIO
+          scripts/config --enable VIRTIO_PCI
+          scripts/config --enable FAILOVER
+          scripts/config --enable NET_FAILOVER
+          scripts/config --enable VIRTIO_NET
+          scripts/config --enable TUN
+          scripts/config --enable INET_DIAG
+          scripts/config --enable INET_TCP_DIAG
+          scripts/config --enable INET_UDP_DIAG
+          scripts/config --enable NET_SCH_INGRESS
+          scripts/config --enable NET_CLS_BPF
+          scripts/config --enable NET_ACT_BPF
 
           # === VPS 内存优化 ===
           # 默认启用 zswap 压缩交换缓存
@@ -550,9 +566,13 @@ jobs:
           # These are product guarantees, not optional optimization hints.
           for required in \
             'CONFIG_TCP_CONG_BBR=y' \
+            'CONFIG_TCP_CONG_CUBIC=y' \
             'CONFIG_DEFAULT_TCP_CONG="bbr"' \
             'CONFIG_NET_SCH_FQ=y' \
             'CONFIG_DEFAULT_NET_SCH="fq"' \
+            'CONFIG_VIRTIO_NET=y' \
+            'CONFIG_INET_TCP_DIAG=y' \
+            'CONFIG_CGROUP_BPF=y' \
             'CONFIG_DEBUG_INFO_BTF=y'; do
             grep -Fxq "$required" .config || { echo "::error::必需的内核配置未生效: $required"; exit 1; }
           done
@@ -686,9 +706,9 @@ jobs:
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/${TAG}" > "$RUNNER_TEMP/release.json"
           RELEASE_ID=$(jq -er '.id' "$RUNNER_TEMP/release.json")
             if [ "$PROFILE" = "aggressive" ]; then
-              VARIANT="实验性激进版：STARTUP 3.0×、CRUISE 1.2×、BBR 内部丢包阈值 25%；保留 ECN 和其他恢复机制。该阈值不保证实际丢包容忍率，可能增加重传及共享链路负载。"
+              VARIANT="实验性激进版 v2（晚高峰零膨胀）：CRUISE 1.0×（无稳态排队膨胀）、STARTUP 2.77×、loss_thresh 25%、beta 15%、headroom 10%、probe_base 1s/32r、关闭单包 TLP 降速；内置 BBRv3/CUBIC/Reno 与 virtio_net。"
             else
-              VARIANT="BBRv3 (default) · fq · NO_HZ_IDLE · PREEMPT_LAZY · HZ=250 · ZSTD · BTF · GCC 16"
+              VARIANT="BBRv3 (default) · CUBIC · fq · virtio_net · NO_HZ_IDLE · PREEMPT_LAZY · HZ=250 · ZSTD · BTF · GCC 16"
             fi
             BODY="## Linux ${{ env.KERNEL_VERSION }} + BBRv3${{ env.PROFILE_SUFFIX }}
 

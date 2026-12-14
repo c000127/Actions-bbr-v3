@@ -67,6 +67,8 @@ AGGRESSIVE_MARKER='# Managed by Actions-bbr-v3 aggressive profile'
 MANAGED_PACKAGES="${BBRV3_MANAGED_PACKAGES:-/var/lib/xanmod-bbr/managed-packages}"
 MANAGED_MARKER='# Managed by Actions-bbr-v3 package registry'
 GRUB_CONFIG="${BBRV3_GRUB_CONFIG:-/boot/grub/grub.cfg}"
+NET_TUNE_SCRIPT="${BBRV3_NET_TUNE_SCRIPT:-/usr/local/sbin/xanmod-net-tune}"
+NET_TUNE_URL="${BBRV3_NET_TUNE_URL:-https://raw.githubusercontent.com/c000127/Actions-bbr-v3/main/scripts/vps-net-tune.sh}"
 DOWNLOAD_DIR=$(mktemp -d) || { echo -e "${UI_RED}无法创建临时下载目录${UI_RESET}" >&2; exit 1; }
 trap 'rm -rf -- "$DOWNLOAD_DIR"' EXIT
 
@@ -541,7 +543,7 @@ download_and_install() {
         echo -e "${UI_YELLOW}  ⚠ 请确认 GRUB 选择的是 $installed_kernel；必要时在高级选项中选择${UI_RESET}"
         echo -e "${UI_YELLOW}    VPS 无交互启动方法请参阅 README；启动后请检查一次性启动项是否清除${UI_RESET}"
     else
-        echo -e "${UI_CYAN}  可在菜单中临时启用 BBR${UI_RESET}"
+        echo -e "${UI_CYAN}  可在菜单中临时启用 BBR，或使用菜单 9 应用通用网络保底优化${UI_RESET}"
         echo -e "${UI_YELLOW}  ⚠ 使用该内核需要重启；安装旧版时请确认 GRUB 选择的版本${UI_RESET}"
     fi
     current_algo=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
@@ -886,6 +888,49 @@ do_uninstall() {
     return 0
 }
 
+do_net_baseline() {
+    local sub choice script_path="" local_candidate=""
+    echo ""
+    echo -e "${UI_BOLD_BLUE}  通用网络保底优化（NIC / FQ / Sysctl / Route）${UI_RESET}"
+    echo -e "  ${UI_YELLOW}1.${UI_RESET} 应用/更新通用网络保底优化（按内存分级，不覆盖 Skyline/自定义 CC）"
+    echo -e "  ${UI_YELLOW}2.${UI_RESET} 查看当前底层网络栈状态与漂移审计"
+    echo -e "  ${UI_YELLOW}3.${UI_RESET} 回滚并移除本项目网络保底配置"
+    echo -e "  ${UI_YELLOW}0.${UI_RESET} 返回主菜单"
+    echo -n -e "${UI_CYAN}选择 (0-3): ${UI_RESET}"
+    read -r choice || return 0
+    case "$choice" in
+        1) sub="apply" ;;
+        2) sub="audit" ;;
+        3) sub="rollback" ;;
+        0) return 0 ;;
+        *) echo -e "${UI_RED}无效选择${UI_RESET}"; return 1 ;;
+    esac
+
+    if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+        local_candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/scripts/vps-net-tune.sh"
+    fi
+    if [[ -n "$local_candidate" && -f "$local_candidate" ]]; then
+        script_path="$local_candidate"
+    elif [[ "$sub" != "apply" && -x "$NET_TUNE_SCRIPT" ]]; then
+        script_path="$NET_TUNE_SCRIPT"
+    else
+        script_path="$DOWNLOAD_DIR/vps-net-tune.sh"
+        echo -e "${UI_CYAN}下载最新通用网络保底优化脚本...${UI_RESET}"
+        if curl --fail --silent --show-error --location --connect-timeout 15 --max-time 60 \
+            "$NET_TUNE_URL" -o "$script_path"; then
+            chmod 0755 "$script_path"
+        elif [[ -x "$NET_TUNE_SCRIPT" ]]; then
+            echo -e "${UI_YELLOW}无法在线更新脚本，回退使用本机已安装版本: $NET_TUNE_SCRIPT${UI_RESET}" >&2
+            script_path="$NET_TUNE_SCRIPT"
+        else
+            echo -e "${UI_RED}无法下载 vps-net-tune.sh，请检查网络${UI_RESET}" >&2
+            return 1
+        fi
+    fi
+
+    "${SUDO[@]}" bash "$script_path" "$sub"
+}
+
 # ── 主循环 ────────────────────────────────────────────────
 
 while true; do
@@ -927,9 +972,10 @@ while true; do
     echo -e "  ${UI_YELLOW}6.${UI_RESET} 安装/更新激进版（实验性）"
     echo -e "  ${UI_YELLOW}7.${UI_RESET} 选择激进版版本安装"
     echo -e "  ${UI_YELLOW}8.${UI_RESET} 卸载激进版内核"
+    echo -e "  ${UI_YELLOW}9.${UI_RESET} 通用网络保底优化（NIC/FQ/Sysctl/Route）"
     echo -e "  ${UI_YELLOW}0.${UI_RESET} 退出"
     echo ""
-    echo -n -e "${UI_CYAN}选择 (0-8): ${UI_RESET}"
+    echo -n -e "${UI_CYAN}选择 (0-9): ${UI_RESET}"
     if ! read -r action; then
         echo ""
         exit 0
@@ -945,6 +991,7 @@ while true; do
         6) do_install_latest aggressive ;;
         7) do_install_specific aggressive ;;
         8) do_uninstall aggressive ;;
+        9) do_net_baseline ;;
         *) echo -e "${UI_RED}无效选择${UI_RESET}" ;;
     esac
 

@@ -887,3 +887,23 @@ if LC_ALL=C grep -q $'\033' "$TEST_DIR/output"; then
     exit 1
 fi
 echo 'PASS: redirected output is readable without ANSI escape codes'
+
+# Menu 9 (universal network baseline): cancel (0) returns cleanly without running curl
+reset_fixture
+export TEST_CURL_FAIL=1
+run_installer '9\n0\n\n0\n'
+assert_output_contains '通用网络保底优化（NIC / FQ / Sysctl / Route）'
+assert_output_not_contains '无法下载 vps-net-tune.sh'
+echo 'PASS: menu 9 cancel exits submenu without downloading'
+
+# Menu 9 (universal network baseline): invokes local scripts/vps-net-tune.sh for audit
+reset_fixture
+export XANMOD_NET_ALLOW_NONROOT=1
+export XANMOD_NET_MEM_MB=460
+export XANMOD_NET_CPUS=1
+export XANMOD_NET_CONFIG_DIR="$TEST_DIR/net-cfg"
+mkdir -p "$XANMOD_NET_CONFIG_DIR"
+run_installer '9\n2\n\n0\n'
+assert_output_contains 'Kernel:'
+assert_output_contains 'Tier S'
+echo 'PASS: menu 9 invokes vps-net-tune.sh audit successfully'
