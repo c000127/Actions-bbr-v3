@@ -57,7 +57,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runs_on: ubuntu-latest
+            runs_on: ubuntu-24.04
     runs-on: ${{ matrix.runs_on }}
     concurrency:
       group: kernel-${{ github.repository }}-${{ matrix.arch }}-${{ inputs.profile || 'standard' }}
@@ -160,23 +160,20 @@ jobs:
             curl -sf -H "${GH_API}" "https://api.github.com/repos/$1/releases/latest" | jq -r .tag_name | tr -d 'v'
           }
 
-          # ===== 1. GCC 16（最新版编译器）=====
-          echo "===== [1/5] GCC 16 ====="
-          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          # ===== 1. GCC 14 =====
+          echo "===== [1/5] GCC 14 ====="
           sudo apt-get update -qq
-          # 不安装 cmake（系统自带 3.31.6，apt 仓库只有 3.28.3 会降级）
           sudo apt-get install -y --no-install-recommends \
-            gcc-16 g++-16 \
+            gcc-14 g++-14 \
             git build-essential ccache \
             libncurses-dev libssl-dev libelf-dev libdw-dev \
             bison bc flex rsync debhelper \
             dpkg-dev fakeroot kmod cpio dwarves \
-            lz4 zstd xz-utils curl jq patch
-          # 设置 GCC 16 为默认编译器
-          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-16 160 \
-            --slave /usr/bin/g++ g++ /usr/bin/g++-16 \
-            --slave /usr/bin/gcov gcov /usr/bin/gcov-16
-          echo "✅ GCC 16 安装完成: $(gcc-16 --version | head -1)"
+            lz4 zstd xz-utils curl jq patch qemu-system-x86
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 140 \
+            --slave /usr/bin/g++ g++ /usr/bin/g++-14 \
+            --slave /usr/bin/gcov gcov /usr/bin/gcov-14
+          echo "✅ GCC 14 安装完成: $(gcc-14 --version | head -1)"
 
           # ===== 2. ccache（最新版编译缓存）=====
           echo "===== [2/5] ccache ====="
@@ -187,7 +184,7 @@ jobs:
               -o /tmp/ccache.tar.xz; then
               tar -xJf /tmp/ccache.tar.xz -C /tmp/ccache-install --strip-components=1
               sudo install -m 755 /tmp/ccache-install/ccache /usr/bin/ccache
-              for prog in gcc g++ cc c++ gcc-16 g++-16; do
+              for prog in gcc g++ cc c++ gcc-14 g++-14; do
                 sudo ln -sf /usr/bin/ccache "/usr/lib/ccache/${prog}"
               done
               echo "✅ ccache 升级完成: $(ccache --version | head -1)"
@@ -645,6 +642,21 @@ jobs:
           rm -fv linux-image-*-dbg_*.deb linux-libc-dev_*.deb
           echo "最终上传的 .deb 文件："
           ls -lh linux-*.deb
+
+      - name: 🧪 验证内核早期启动（QEMU IvyBridge）
+        run: |
+          set -euo pipefail
+          timeout 12s qemu-system-x86_64 -machine q35 -cpu IvyBridge -m 1024 \
+            -nographic -no-reboot -monitor none -serial file:/tmp/qemu-boot.log \
+            -kernel ./kernel/linux/arch/x86/boot/bzImage \
+            -append "console=ttyS0,115200 earlyprintk=ttyS0,115200" \
+            </dev/null >/dev/null 2>&1 || true
+          grep -q "Linux version " /tmp/qemu-boot.log || {
+            echo "::error::bzImage failed early boot check on IvyBridge"
+            tail -n 30 /tmp/qemu-boot.log || true
+            exit 1
+          }
+          echo "✅ QEMU IvyBridge early boot check passed"
 
       - name: 🧾 为新产物生成独立名称和构建记录
         run: |
