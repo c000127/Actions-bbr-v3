@@ -21,8 +21,13 @@ static const int bbr_pacing_gain[] = {
     BBR_UNIT, /* CRUISE: use the pipe */
     BBR_UNIT, /* REFILL */
 };
+static const u32 bbr_beta = BBR_UNIT * 30 / 100;
 static const u32 bbr_loss_thresh = BBR_UNIT * 2 / 100; /* 2% loss */
+static const bool bbr_loss_probe_recovery = true;
 static const u32 bbr_full_loss_cnt = 6;
+static const u32 bbr_inflight_headroom = BBR_UNIT * 15 / 100;
+static const u32 bbr_bw_probe_max_rounds = 63;
+static const u32 bbr_bw_probe_base_us = 2 * USEC_PER_SEC; /* 2 secs */
 if (bbr_param(sk, full_loss_cnt) && is_loss) { handle_loss(); }
 """
 
@@ -41,10 +46,16 @@ class AggressiveProfileTest(unittest.TestCase):
         result, output = self.run_profile(SOURCE)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BBRV3_AGGRESSIVE_PROFILE", output)
-        self.assertIn("bbr_startup_pacing_gain = BBR_UNIT * 3;", output)
-        self.assertIn("BBR_UNIT * 120 / 100,", output)
+        self.assertIn("bbr_startup_pacing_gain = BBR_UNIT * 277 / 100 + 1;", output)
+        self.assertIn("BBR_UNIT, /* CRUISE: use the pipe */", output)
+        self.assertNotIn("BBR_UNIT * 120 / 100", output)
         self.assertIn("bbr_loss_thresh = BBR_UNIT * 25 / 100;", output)
+        self.assertIn("bbr_beta = BBR_UNIT * 15 / 100;", output)
+        self.assertIn("bbr_loss_probe_recovery = false;", output)
         self.assertIn("bbr_full_loss_cnt = 0;", output)
+        self.assertIn("bbr_inflight_headroom = BBR_UNIT * 10 / 100;", output)
+        self.assertIn("bbr_bw_probe_max_rounds = 32;", output)
+        self.assertIn("bbr_bw_probe_base_us = 1 * USEC_PER_SEC;", output)
         self.assertIn("BBR_UNIT * 5 / 4, /* UP */", output)
         self.assertIn("BBR_UNIT * 91 / 100, /* DOWN */", output)
 

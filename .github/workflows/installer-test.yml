@@ -14,10 +14,12 @@ on:
       - tests/test_build_provenance.py
       - tests/test_release_assets.py
       - tests/test_benchmark_summary.py
+      - tests/test_vps_net_tune.sh
       - tests/bench-bbr-loss.sh
       - tests/build-bbraggr-module.sh
       - tests/summarize-bbr-loss.py
       - scripts/apply-aggressive-bbr.py
+      - scripts/vps-net-tune.sh
       - scripts/plan-pair-build.py
       - scripts/build_provenance.py
       - .github/workflows/CompatibilityTest.yml
@@ -38,10 +40,12 @@ on:
       - tests/test_build_provenance.py
       - tests/test_release_assets.py
       - tests/test_benchmark_summary.py
+      - tests/test_vps_net_tune.sh
       - tests/bench-bbr-loss.sh
       - tests/build-bbraggr-module.sh
       - tests/summarize-bbr-loss.py
       - scripts/apply-aggressive-bbr.py
+      - scripts/vps-net-tune.sh
       - scripts/plan-pair-build.py
       - scripts/build_provenance.py
       - .github/workflows/CompatibilityTest.yml
@@ -62,10 +66,13 @@ jobs:
       - name: 检查语法并运行隔离测试
         run: |
           bash -n install.sh
+          bash -n scripts/vps-net-tune.sh
           bash -n tests/installer_test.sh
+          bash -n tests/test_vps_net_tune.sh
           bash -n tests/bench-bbr-loss.sh
           bash -n tests/build-bbraggr-module.sh
           bash tests/installer_test.sh
+          bash tests/test_vps_net_tune.sh
           python3 tests/compatibility_workflow_test.py
           python3 tests/test_aggressive_profile.py
           python3 tests/test_build_profiles.py

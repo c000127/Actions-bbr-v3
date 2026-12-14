@@ -65,6 +65,22 @@ Enable-Option ([ref]$content) "CONFIG_ZSWAP_DEFAULT_ON"
 Write-Host "  [*] Enable PAGE_POOL_STATS"
 Enable-Option ([ref]$content) "CONFIG_PAGE_POOL_STATS"
 
+# 5b. Built-in VPS networking, congestion control, socket diagnostics & eBPF TC
+Write-Host "  [*] Enable built-in CUBIC, VIRTIO/VIRTIO_NET, TUN, INET_*_DIAG, NET_SCH_INGRESS, NET_CLS/ACT_BPF"
+Enable-Option ([ref]$content) "CONFIG_TCP_CONG_CUBIC"
+Enable-Option ([ref]$content) "CONFIG_VIRTIO"
+Enable-Option ([ref]$content) "CONFIG_VIRTIO_PCI"
+Enable-Option ([ref]$content) "CONFIG_FAILOVER"
+Enable-Option ([ref]$content) "CONFIG_NET_FAILOVER"
+Enable-Option ([ref]$content) "CONFIG_VIRTIO_NET"
+Enable-Option ([ref]$content) "CONFIG_TUN"
+Enable-Option ([ref]$content) "CONFIG_INET_DIAG"
+Enable-Option ([ref]$content) "CONFIG_INET_TCP_DIAG"
+Enable-Option ([ref]$content) "CONFIG_INET_UDP_DIAG"
+Enable-Option ([ref]$content) "CONFIG_NET_SCH_INGRESS"
+Enable-Option ([ref]$content) "CONFIG_NET_CLS_BPF"
+Enable-Option ([ref]$content) "CONFIG_NET_ACT_BPF"
+
 # 6. ZRAM default compression: lzo-rle -> zstd (better ratio)
 Write-Host "  [*] ZRAM compression: lzo-rle -> zstd"
 Disable-Option ([ref]$content) "CONFIG_ZRAM_DEF_COMP_LZORLE"
