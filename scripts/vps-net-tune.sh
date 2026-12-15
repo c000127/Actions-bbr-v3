@@ -6,6 +6,7 @@ MARKER='# Managed by Actions-bbr-v3 net-baseline'
 SYSCTL_CONF="${XANMOD_NET_SYSCTL_CONF:-/etc/sysctl.d/99-z-xanmod-net-baseline.conf}"
 SYSCTL_DIR="${XANMOD_NET_SYSCTL_DIR:-/etc/sysctl.d}"
 CONFIG_DIR="${XANMOD_NET_CONFIG_DIR:-/etc/xanmod-bbr}"
+CONFIG_FILE="${CONFIG_DIR}/config"
 STATE_DIR="${XANMOD_NET_STATE_DIR:-/var/lib/xanmod-bbr}"
 BACKUP_DIR="${STATE_DIR}/net-baseline-backup"
 ROUTES_CONF="${CONFIG_DIR}/routes.conf"
@@ -26,6 +27,8 @@ PRESERVE_QDISC=0
 WAIT_BOOT=0
 INITCWND=32
 INITRWND=32
+INITCWND6=""
+INITRWND6=""
 
 log()  { printf '[xanmod-net-tune] %s\n' "$*"; }
 warn() { printf '[xanmod-net-tune] WARN: %s\n' "$*" >&2; }
@@ -43,6 +46,8 @@ Options:
   --preserve-qdisc
   --initcwnd <N>
   --initrwnd <N>
+  --initcwnd6 <N>
+  --initrwnd6 <N>
   --wait-boot
   -h, --help
 EOF
@@ -208,11 +213,39 @@ resolve_target_cc() {
 
 # ── Interface & Route Helpers ──────────────────────────────
 
+resolve_nhid_spec() {
+    local fam=$1 nhid=$2 nh_out=""
+    [[ -n "$nhid" ]] || return 0
+    nh_out=$(ip "$fam" nexthop get id "$nhid" 2>/dev/null || true)
+    [[ -n "$nh_out" ]] || return 0
+    awk '{
+        gw=""; dev=""; onlink=""
+        for (i = 1; i <= NF; i++) {
+            if ($i == "via" && (i + 1) <= NF && gw == "") gw = $(i + 1)
+            else if ($i == "dev" && (i + 1) <= NF && dev == "") dev = $(i + 1)
+            else if ($i == "onlink") onlink = "onlink"
+        }
+        if (gw != "" || dev != "") printf "%s|%s|%s\n", gw, dev, onlink
+    }' <<< "$nh_out"
+}
+
 detect_primary_ifaces() {
+    local fam routes line nhid nh_out
     {
-        ip -4 route show default 2>/dev/null || true
-        ip -6 route show default 2>/dev/null || true
-    } | awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="" && !seen[$(i+1)]++) print $(i+1)}'
+        for fam in -4 -6; do
+            routes=$(ip "$fam" route show default 2>/dev/null || true)
+            while IFS= read -r line; do
+                [[ -n "$line" ]] || continue
+                grep -qE '(^| )linkdown( |$)' <<< "$line" && continue
+                awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="") print $(i+1)}' <<< "$line"
+                nhid=$(awk '{for(i=1;i<=NF;i++) if($i=="nhid") {print $(i+1); exit}}' <<< "$line")
+                if [[ -n "$nhid" ]]; then
+                    nh_out=$(ip "$fam" nexthop get id "$nhid" 2>/dev/null || true)
+                    [[ -n "$nh_out" ]] && awk '{for(i=1;i<=NF;i++) if($i=="dev" && $(i+1)!="") print $(i+1)}' <<< "$nh_out"
+                fi
+            done <<< "$routes"
+        done
+    } | awk 'NF && !seen[$0]++'
 }
 
 is_managed_or_absent() {
@@ -520,32 +553,51 @@ clean_route_spec() {
 }
 
 tune_default_routes_family() {
-    local fam=$1 routes=$2 line cleaned
+    local fam=$1 routes=$2 line cleaned cwnd rwnd
+    if [[ "$fam" == "-6" ]]; then
+        cwnd="$INITCWND6"
+        rwnd="$INITRWND6"
+    else
+        cwnd="$INITCWND"
+        rwnd="$INITRWND"
+    fi
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
-        # Skip ECMP multipath continuation lines and multipath headers (no via/dev/nhid)
+        # Skip ECMP multipath continuation lines, multipath headers, and linkdown routes
         [[ "$line" =~ ^[[:space:]]*nexthop[[:space:]] ]] && continue
+        grep -qE '(^| )linkdown( |$)' <<< "$line" && continue
         if ! grep -qE '(^| )(via|dev|nhid) ' <<< "$line"; then
             continue
         fi
-        if grep -qE "(^| )initcwnd (lock )?${INITCWND}( |$)" <<< "$line" && \
-           grep -qE "(^| )initrwnd (lock )?${INITRWND}( |$)" <<< "$line"; then
+        if grep -qE "(^| )initcwnd (lock )?${cwnd}( |$)" <<< "$line" && \
+           grep -qE "(^| )initrwnd (lock )?${rwnd}( |$)" <<< "$line"; then
             continue
         fi
         cleaned=$(clean_route_spec <<< "$line")
         [[ -n "$cleaned" ]] || continue
         if [[ $DRY_RUN -eq 1 ]]; then
-            log "[dry-run] ip $fam route replace $cleaned initcwnd $INITCWND initrwnd $INITRWND"
+            log "[dry-run] ip $fam route replace $cleaned initcwnd $cwnd initrwnd $rwnd"
         else
             # shellcheck disable=SC2086
-            ip "$fam" route replace $cleaned initcwnd "$INITCWND" initrwnd "$INITRWND" 2>/dev/null || \
+            ip "$fam" route replace $cleaned initcwnd "$cwnd" initrwnd "$rwnd" 2>/dev/null || \
                 warn "could not update IP${fam#-} default route: $cleaned"
         fi
     done <<< "$routes"
 }
 
+ipv6_expected() {
+    local dis=1 ra_all=0 ra_def=0 has_global=""
+    [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && dis=$(</proc/sys/net/ipv6/conf/all/disable_ipv6)
+    [[ "$dis" == "0" ]] || return 1
+    has_global=$(ip -6 addr show scope global 2>/dev/null || true)
+    [[ -n "$has_global" ]] && return 0
+    [[ -r /proc/sys/net/ipv6/conf/all/accept_ra ]] && ra_all=$(</proc/sys/net/ipv6/conf/all/accept_ra)
+    [[ -r /proc/sys/net/ipv6/conf/default/accept_ra ]] && ra_def=$(</proc/sys/net/ipv6/conf/default/accept_ra)
+    (( ra_all == 1 || ra_all == 2 || ra_def == 1 || ra_def == 2 ))
+}
+
 tune_default_routes() {
-    local waited=0 def4="" def6=""
+    local waited=0 v6_wait=0 def4="" def6=""
     if [[ $WAIT_BOOT -eq 1 ]]; then
         while (( waited < 15 )); do
             def4=$(ip -4 route show default 2>/dev/null || true)
@@ -554,6 +606,14 @@ tune_default_routes() {
             sleep 1
             waited=$((waited + 1))
         done
+        if [[ -n "$def4" && -z "$def6" ]] && ipv6_expected; then
+            while (( v6_wait < 4 )); do
+                sleep 1
+                def6=$(ip -6 route show default 2>/dev/null || true)
+                [[ -n "$def6" ]] && break
+                v6_wait=$((v6_wait + 1))
+            done
+        fi
     else
         def4=$(ip -4 route show default 2>/dev/null || true)
         def6=$(ip -6 route show default 2>/dev/null || true)
@@ -563,21 +623,36 @@ tune_default_routes() {
     [[ -n "$def6" ]] && tune_default_routes_family -6 "$def6"
 }
 
+extract_default_nexthop() {
+    local fam=$1 def nhid gw="" dev="" onlink="" nh_resolved=""
+    def=$(ip "$fam" route show default 2>/dev/null | awk '!(/(^| )linkdown( |$)/) && /(^| )(via|dev|nhid) /{print; exit}' || true)
+    [[ -n "$def" ]] || return 0
+    gw=$(awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}' <<< "$def")
+    dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' <<< "$def")
+    grep -qw onlink <<< "$def" && onlink="onlink"
+    if [[ -z "$dev" && -z "$gw" ]]; then
+        nhid=$(awk '{for(i=1;i<=NF;i++) if($i=="nhid") {print $(i+1); exit}}' <<< "$def")
+        if [[ -n "$nhid" ]]; then
+            nh_resolved=$(resolve_nhid_spec "$fam" "$nhid")
+            if [[ -n "$nh_resolved" ]]; then
+                IFS='|' read -r gw dev onlink <<< "$nh_resolved"
+            fi
+        fi
+    fi
+    printf '%s|%s|%s\n' "$gw" "$dev" "$onlink"
+}
+
 # Optional declarative per-route rules in /etc/xanmod-bbr/routes.conf:
 #   <target-cidr> [via <gw> dev <if> [onlink]] [initcwnd N] [initrwnd N] [rto_min Nms] [congctl algo]
 # If `via`/`dev` are omitted, automatically inherits the active default route gateway and device.
 tune_custom_routes() {
     [[ -f "$ROUTES_CONF" ]] || return 0
-    local def4_gw="" def4_dev="" def4_onlink="" def6_gw="" def6_dev="" def6_onlink=""
-    local def4 def6 line target rest fam gw dev onlink spec
-    def4=$(ip -4 route show default 2>/dev/null | awk '/(^| )(via|dev) /{print; exit}' || true)
-    def6=$(ip -6 route show default 2>/dev/null | awk '/(^| )(via|dev) /{print; exit}' || true)
-    def4_gw=$(awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}' <<< "$def4")
-    def4_dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' <<< "$def4")
-    grep -qw onlink <<< "$def4" && def4_onlink="onlink"
-    def6_gw=$(awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}' <<< "$def6")
-    def6_dev=$(awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' <<< "$def6")
-    grep -qw onlink <<< "$def6" && def6_onlink="onlink"
+    local def4_info="" def6_info="" def4_gw="" def4_dev="" def4_onlink="" def6_gw="" def6_dev="" def6_onlink=""
+    local line target rest fam gw dev onlink spec
+    def4_info=$(extract_default_nexthop -4)
+    [[ -n "$def4_info" ]] && IFS='|' read -r def4_gw def4_dev def4_onlink <<< "$def4_info"
+    def6_info=$(extract_default_nexthop -6)
+    [[ -n "$def6_info" ]] && IFS='|' read -r def6_gw def6_dev def6_onlink <<< "$def6_info"
 
     while IFS= read -r line; do
         line=${line%%#*}
@@ -636,7 +711,7 @@ Before=skyline-speeder-enable.service
 
 [Service]
 Type=oneshot
-ExecStart=${SELF_BIN} reconcile --wait-boot --initcwnd ${INITCWND} --initrwnd ${INITRWND}
+ExecStart=${SELF_BIN} reconcile --wait-boot --initcwnd ${INITCWND} --initrwnd ${INITRWND} --initcwnd6 ${INITCWND6} --initrwnd6 ${INITRWND6}
 
 [Install]
 WantedBy=multi-user.target
@@ -648,7 +723,7 @@ ${MARKER}
 Description=Actions-bbr-v3 periodic drift-proof route/qdisc reconcile
 
 [Timer]
-OnBootSec=90s
+OnBootSec=20s
 OnUnitActiveSec=5min
 AccuracySec=30s
 Unit=xanmod-net-tune.service
@@ -662,7 +737,7 @@ EOF
 ${MARKER}
 [ "\${IFACE:-lo}" = "lo" ] && exit 0
 [ -x "${SELF_BIN}" ] || exit 0
-"${SELF_BIN}" reconcile --initcwnd ${INITCWND} --initrwnd ${INITRWND} >/dev/null 2>&1 || true
+"${SELF_BIN}" reconcile --initcwnd ${INITCWND} --initrwnd ${INITRWND} --initcwnd6 ${INITCWND6} --initrwnd6 ${INITRWND6} >/dev/null 2>&1 || true
 EOF
 )
 
@@ -683,7 +758,7 @@ backup_state_once() {
     [[ $DRY_RUN -eq 0 ]] || return 0
     [[ -d "$BACKUP_DIR" ]] && return 0
     mkdir -p "$BACKUP_DIR"
-    sysctl -a 2>/dev/null | grep -E '^(net\.core\.|net\.ipv4\.(tcp|udp|ip_local))' > "$BACKUP_DIR/sysctl.before" || true
+    sysctl -a 2>/dev/null | grep -E '^(net\.core\.|net\.ipv4\.(tcp|udp|ip_local)|net\.ipv6\.(conf\.(all|default)\.|route\.))' > "$BACKUP_DIR/sysctl.before" || true
     ip -4 route show > "$BACKUP_DIR/routes4.before" 2>/dev/null || true
     ip -6 route show > "$BACKUP_DIR/routes6.before" 2>/dev/null || true
     tc qdisc show > "$BACKUP_DIR/qdisc.before" 2>/dev/null || true
@@ -819,6 +894,7 @@ cmd_status() {
     while IFS= read -r rline; do
         [[ -n "$rline" ]] || continue
         [[ "$rline" =~ ^[[:space:]]*nexthop[[:space:]] ]] && continue
+        grep -qE '(^| )linkdown( |$)' <<< "$rline" && continue
         grep -qE '(^| )(via|dev|nhid) ' <<< "$rline" || continue
         if ! grep -qE "(^| )initcwnd (lock )?${INITCWND}( |$)" <<< "$rline" || \
            ! grep -qE "(^| )initrwnd (lock )?${INITRWND}( |$)" <<< "$rline"; then
@@ -829,16 +905,17 @@ cmd_status() {
     while IFS= read -r rline; do
         [[ -n "$rline" ]] || continue
         [[ "$rline" =~ ^[[:space:]]*nexthop[[:space:]] ]] && continue
+        grep -qE '(^| )linkdown( |$)' <<< "$rline" && continue
         grep -qE '(^| )(via|dev|nhid) ' <<< "$rline" || continue
-        if ! grep -qE "(^| )initcwnd (lock )?${INITCWND}( |$)" <<< "$rline" || \
-           ! grep -qE "(^| )initrwnd (lock )?${INITRWND}( |$)" <<< "$rline"; then
-            warn "drift: IPv6 default route missing initcwnd ${INITCWND}/initrwnd ${INITRWND}: $rline"
+        if ! grep -qE "(^| )initcwnd (lock )?${INITCWND6}( |$)" <<< "$rline" || \
+           ! grep -qE "(^| )initrwnd (lock )?${INITRWND6}( |$)" <<< "$rline"; then
+            warn "drift: IPv6 default route missing initcwnd ${INITCWND6}/initrwnd ${INITRWND6}: $rline"
             drift=1
         fi
     done <<< "$def6"
 
     if [[ -f "$ROUTES_CONF" ]]; then
-        local cline target rest cfam
+        local cline target rest cfam cur_route norm_rest attr val
         while IFS= read -r cline; do
             cline=${cline%%#*}
             cline=$(awk '{$1=$1; print}' <<< "$cline")
@@ -846,10 +923,20 @@ cmd_status() {
             read -r target rest <<< "$cline"
             [[ -n "$target" && -n "$rest" ]] || continue
             [[ "$target" == *:* ]] && cfam="-6" || cfam="-4"
-            if [[ -z "$(ip "$cfam" route show "$target" 2>/dev/null || true)" ]]; then
+            cur_route=$(ip "$cfam" route show "$target" 2>/dev/null || true)
+            if [[ -z "$cur_route" ]]; then
                 warn "drift: custom route missing in FIB: $target"
                 drift=1
+                continue
             fi
+            norm_rest=$(sed -E 's/(congctl|initcwnd|initrwnd|rto_min) lock /\1 /g' <<< "$rest")
+            for attr in congctl initcwnd initrwnd rto_min; do
+                val=$(awk -v k="$attr" '{for(i=1;i<=NF;i++) if($i==k && (i+1)<=NF) {print $(i+1); exit}}' <<< "$norm_rest")
+                if [[ -n "$val" ]] && ! grep -qE "(^| )${attr} (lock )?${val}( |$)" <<< "$cur_route"; then
+                    warn "drift: custom route ${target} attribute mismatch (${attr} ${val})"
+                    drift=1
+                fi
+            done
         done < "$ROUTES_CONF"
     fi
 
@@ -859,12 +946,36 @@ cmd_status() {
     return 0
 }
 
+rollback_default_routes() {
+    local fam routes line cleaned
+    for fam in -4 -6; do
+        routes=$(ip "$fam" route show default 2>/dev/null || true)
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            [[ "$line" =~ ^[[:space:]]*nexthop[[:space:]] ]] && continue
+            grep -qE '(^| )linkdown( |$)' <<< "$line" && continue
+            grep -qE '(^| )(via|dev|nhid) ' <<< "$line" || continue
+            grep -qE '(^| )(initcwnd|initrwnd) ' <<< "$line" || continue
+            cleaned=$(clean_route_spec <<< "$line")
+            [[ -n "$cleaned" ]] || continue
+            if [[ $DRY_RUN -eq 1 ]]; then
+                log "[dry-run] ip $fam route replace $cleaned"
+            else
+                # shellcheck disable=SC2086
+                ip "$fam" route replace $cleaned 2>/dev/null || \
+                    warn "could not restore IP${fam#-} default route: $cleaned"
+            fi
+        done <<< "$routes"
+    done
+}
+
 cmd_rollback() {
     require_root
     local target removed_unit=0
     for target in "$SYSCTL_CONF" "$SERVICE_UNIT" "$TIMER_UNIT" "$IFUP_HOOK"; do
         is_managed_or_absent "$target" || exit 1
     done
+    rollback_default_routes
     if [[ -e "$TIMER_UNIT" || -e "$SERVICE_UNIT" ]] && command -v systemctl >/dev/null 2>&1; then
         if [[ $DRY_RUN -eq 1 ]]; then
             log "[dry-run] systemctl disable --now xanmod-net-tune.timer xanmod-net-tune.service"
@@ -886,7 +997,44 @@ cmd_rollback() {
         [[ $removed_unit -eq 1 ]] && systemctl daemon-reload 2>/dev/null || true
         sysctl --system >/dev/null 2>&1 || true
     fi
-    log "rolled back Actions-bbr-v3 net-baseline (backups preserved under $BACKUP_DIR)"
+    log "rolled back Actions-bbr-v3 net-baseline (default route windows cleared; reboot clears remaining runtime qdisc/kernel defaults; backups under $BACKUP_DIR)"
+}
+
+load_config_file() {
+    [[ -f "$CONFIG_FILE" ]] || return 0
+    local raw line key val
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        line=${raw%%#*}
+        line=$(awk '{$1=$1; print}' <<< "$line")
+        [[ -n "$line" ]] || continue
+        [[ "$line" == *=* ]] || continue
+        key=${line%%=*}
+        val=${line#*=}
+        key=$(awk '{$1=$1; print}' <<< "$key")
+        val=$(awk '{$1=$1; print}' <<< "$val")
+        if [[ "$val" =~ ^\".*\"$ || "$val" =~ ^\'.*\'$ ]]; then
+            val=${val:1:${#val}-2}
+        fi
+        case "$key" in
+            INITCWND) INITCWND="$val" ;;
+            INITRWND) INITRWND="$val" ;;
+            INITCWND6) INITCWND6="$val" ;;
+            INITRWND6) INITRWND6="$val" ;;
+            FORCE_CC) FORCE_CC="$val" ;;
+            PRESERVE_CC)
+                case "$val" in
+                    1|true|yes) PRESERVE_CC=1 ;;
+                    0|false|no) PRESERVE_CC=0 ;;
+                esac
+                ;;
+            PRESERVE_QDISC)
+                case "$val" in
+                    1|true|yes) PRESERVE_QDISC=1 ;;
+                    0|false|no) PRESERVE_QDISC=0 ;;
+                esac
+                ;;
+        esac
+    done < "$CONFIG_FILE"
 }
 
 # ── Argument Parsing ───────────────────────────────────────
@@ -899,6 +1047,8 @@ case "$ACTION" in
     *) err "unknown command: $ACTION"; usage >&2; exit 2 ;;
 esac
 
+load_config_file
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run) DRY_RUN=1 ;;
@@ -909,20 +1059,25 @@ while [[ $# -gt 0 ]]; do
         --wait-boot) WAIT_BOOT=1 ;;
         --initcwnd) [[ $# -ge 2 ]] || { err "--initcwnd needs a value"; exit 2; }; INITCWND="$2"; shift ;;
         --initrwnd) [[ $# -ge 2 ]] || { err "--initrwnd needs a value"; exit 2; }; INITRWND="$2"; shift ;;
+        --initcwnd6) [[ $# -ge 2 ]] || { err "--initcwnd6 needs a value"; exit 2; }; INITCWND6="$2"; shift ;;
+        --initrwnd6) [[ $# -ge 2 ]] || { err "--initrwnd6 needs a value"; exit 2; }; INITRWND6="$2"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) err "unknown option: $1"; exit 2 ;;
     esac
     shift
 done
 
-if ! [[ "$INITCWND" =~ ^[0-9]+$ && "$INITCWND" -ge 10 && "$INITCWND" -le 64 ]]; then
-    err "invalid --initcwnd: $INITCWND (expected 10-64)"
-    exit 2
-fi
-if ! [[ "$INITRWND" =~ ^[0-9]+$ && "$INITRWND" -ge 10 && "$INITRWND" -le 64 ]]; then
-    err "invalid --initrwnd: $INITRWND (expected 10-64)"
-    exit 2
-fi
+INITCWND6=${INITCWND6:-$INITCWND}
+INITRWND6=${INITRWND6:-$INITRWND}
+
+for _opt_pair in "initcwnd:${INITCWND}" "initrwnd:${INITRWND}" "initcwnd6:${INITCWND6}" "initrwnd6:${INITRWND6}"; do
+    _opt_name=${_opt_pair%%:*}
+    _opt_val=${_opt_pair#*:}
+    if ! [[ "$_opt_val" =~ ^[0-9]+$ && "$_opt_val" -ge 10 && "$_opt_val" -le 64 ]]; then
+        err "invalid --${_opt_name}: $_opt_val (expected 10-64)"
+        exit 2
+    fi
+done
 
 case "$ACTION" in
     apply)     cmd_apply ;;

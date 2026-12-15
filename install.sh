@@ -69,6 +69,7 @@ MANAGED_MARKER='# Managed by Actions-bbr-v3 package registry'
 GRUB_CONFIG="${BBRV3_GRUB_CONFIG:-/boot/grub/grub.cfg}"
 NET_TUNE_SCRIPT="${BBRV3_NET_TUNE_SCRIPT:-/usr/local/sbin/xanmod-net-tune}"
 NET_TUNE_URL="${BBRV3_NET_TUNE_URL:-https://raw.githubusercontent.com/c000127/Actions-bbr-v3/main/scripts/vps-net-tune.sh}"
+NET_TUNE_FALLBACK_URL="${BBRV3_NET_TUNE_FALLBACK_URL:-https://cdn.jsdelivr.net/gh/c000127/Actions-bbr-v3@main/scripts/vps-net-tune.sh}"
 DOWNLOAD_DIR=$(mktemp -d) || { echo -e "${UI_RED}无法创建临时下载目录${UI_RESET}" >&2; exit 1; }
 trap 'rm -rf -- "$DOWNLOAD_DIR"' EXIT
 
@@ -894,14 +895,16 @@ do_net_baseline() {
     echo -e "${UI_BOLD_BLUE}  网络参数配置${UI_RESET}"
     echo -e "  ${UI_YELLOW}1.${UI_RESET} 应用配置"
     echo -e "  ${UI_YELLOW}2.${UI_RESET} 查看状态"
-    echo -e "  ${UI_YELLOW}3.${UI_RESET} 移除配置"
+    echo -e "  ${UI_YELLOW}3.${UI_RESET} 检查差异"
+    echo -e "  ${UI_YELLOW}4.${UI_RESET} 移除配置"
     echo -e "  ${UI_YELLOW}0.${UI_RESET} 返回主菜单"
-    echo -n -e "${UI_CYAN}选择 (0-3): ${UI_RESET}"
+    echo -n -e "${UI_CYAN}选择 (0-4): ${UI_RESET}"
     read -r choice || return 0
     case "$choice" in
         1) sub="apply" ;;
-        2) sub="audit" ;;
-        3) sub="rollback" ;;
+        2) sub="status" ;;
+        3) sub="audit" ;;
+        4) sub="rollback" ;;
         0) return 0 ;;
         *) echo -e "${UI_RED}无效选择${UI_RESET}"; return 1 ;;
     esac
@@ -919,11 +922,15 @@ do_net_baseline() {
         if curl --fail --silent --show-error --location --connect-timeout 15 --max-time 60 \
             "$NET_TUNE_URL" -o "$script_path"; then
             chmod 0755 "$script_path"
+        elif [[ -n "$NET_TUNE_FALLBACK_URL" && "$NET_TUNE_FALLBACK_URL" != "$NET_TUNE_URL" ]] && \
+             curl --fail --silent --show-error --location --connect-timeout 15 --max-time 60 \
+             "$NET_TUNE_FALLBACK_URL" -o "$script_path"; then
+            chmod 0755 "$script_path"
         elif [[ -x "$NET_TUNE_SCRIPT" ]]; then
             echo -e "${UI_YELLOW}回退使用本机脚本: $NET_TUNE_SCRIPT${UI_RESET}" >&2
             script_path="$NET_TUNE_SCRIPT"
         else
-            echo -e "${UI_RED}无法下载配置脚本，请检查网络${UI_RESET}" >&2
+            echo -e "${UI_RED}无法下载配置脚本，请检查网络或设置 BBRV3_NET_TUNE_URL${UI_RESET}" >&2
             return 1
         fi
     fi

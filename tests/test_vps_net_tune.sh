@@ -24,8 +24,20 @@ case "$cmd" in
             [[ -n "${MOCK_DEF6:-}" ]] && printf '%s\n' "$MOCK_DEF6"
             exit 0
         fi
+        if [[ "${2:-}" == "nexthop" && "${3:-}" == "get" && "${4:-}" == "id" ]]; then
+            if [[ -n "${MOCK_NH_MAP:-}" ]]; then
+                awk -v id="${5:-}" '$1=="id" && $2==id {print}' <<< "$MOCK_NH_MAP"
+            elif [[ -n "${MOCK_NH_SPEC:-}" ]]; then
+                printf '%s\n' "$MOCK_NH_SPEC"
+            fi
+            exit 0
+        fi
         if [[ "${2:-}" == "route" && "${3:-}" == "show" && -n "${4:-}" ]]; then
-            [[ "${MOCK_FIB_HAS_CUSTOM:-1}" == "1" ]] && printf '%s via 192.0.2.1 dev eth0\n' "$4"
+            if [[ -n "${MOCK_FIB_CUSTOM_OUT:-}" ]]; then
+                printf '%s\n' "$MOCK_FIB_CUSTOM_OUT"
+            elif [[ "${MOCK_FIB_HAS_CUSTOM:-1}" == "1" ]]; then
+                printf '%s via 192.0.2.1 dev eth0\n' "$4"
+            fi
             exit 0
         fi
         printf 'ip %s\n' "$*" >> "$MOCK_LOG"
@@ -62,7 +74,10 @@ case "$cmd" in
                     *) echo "0" ;;
                 esac
                 ;;
-            -a) echo "net.core.default_qdisc = fq" ;;
+            -a)
+                printf 'net.core.default_qdisc = fq\n'
+                printf 'net.ipv6.conf.all.accept_ra = 2\n'
+                ;;
             *) printf 'sysctl %s\n' "$*" >> "$MOCK_LOG" ;;
         esac
         exit 0
@@ -99,7 +114,7 @@ export XANMOD_NET_BIN="$TEST_DIR/xanmod-net-tune"
 reset_case() {
     : > "$MOCK_LOG"
     rm -rf "$TEST_DIR/sysctl.d/"* "$TEST_DIR/config/"* "$TEST_DIR/state/"* "$TEST_DIR/systemd/"* "$TEST_DIR/ifup/"* "$TEST_DIR/xanmod-net-tune" "$TEST_DIR/mq_handle_1"
-    unset MOCK_DEF4 MOCK_DEF6 MOCK_QDISC MOCK_CC MOCK_AVAIL MOCK_DQ MOCK_SKYLINE MOCK_FIB_HAS_CUSTOM MOCK_SSI MOCK_THIN MOCK_NMS MOCK_MTU MOCK_UDPR MOCK_RDEF XANMOD_NET_MEM_MB XANMOD_NET_CPUS
+    unset MOCK_DEF4 MOCK_DEF6 MOCK_NH_SPEC MOCK_NH_MAP MOCK_QDISC MOCK_CC MOCK_AVAIL MOCK_DQ MOCK_SKYLINE MOCK_FIB_HAS_CUSTOM MOCK_FIB_CUSTOM_OUT MOCK_SSI MOCK_THIN MOCK_NMS MOCK_MTU MOCK_UDPR MOCK_RDEF XANMOD_NET_MEM_MB XANMOD_NET_CPUS
 }
 
 assert_in() { grep -Fq -- "$1" "$2" || { echo "FAIL: missing '$1' in $2" >&2; cat "$2" >&2; exit 1; }; }
@@ -222,6 +237,77 @@ printf '154.40.61.32/32 congctl bbr initcwnd 32\n' > "$TEST_DIR/config/routes.co
 export MOCK_FIB_HAS_CUSTOM=0
 if bash "$SCRIPT" audit >/dev/null 2>&1; then
     echo "FAIL: audit missed missing custom route in FIB" >&2
+    exit 1
+fi
+
+# 11. Pure nhid default route + linkdown backup route skipped in iface & custom route detection
+reset_case
+export XANMOD_NET_MEM_MB=964 XANMOD_NET_CPUS=1
+export MOCK_DEF4=$'default via 203.0.113.1 dev eth9 linkdown\ndefault nhid 12 proto static'
+export MOCK_DEF6='default nhid 13 proto ra'
+export MOCK_NH_MAP=$'id 12 via 192.0.2.1 dev eth0\nid 13 via fe80::1 dev eth6'
+cat > "$TEST_DIR/config/routes.conf" <<'EOF'
+198.51.100.20/32 congctl bbr initcwnd 32
+2001:db8::1/128 congctl bbr initcwnd 20
+EOF
+bash "$SCRIPT" reconcile >/dev/null
+assert_in "tc qdisc replace dev eth0 root fq" "$MOCK_LOG"
+assert_in "tc qdisc replace dev eth6 root fq" "$MOCK_LOG"
+assert_not_in "dev eth9" "$MOCK_LOG"
+assert_in "ip -4 route replace 198.51.100.20/32 via 192.0.2.1 dev eth0 congctl bbr initcwnd 32" "$MOCK_LOG"
+assert_in "ip -6 route replace 2001:db8::1/128 via fe80::1 dev eth6 congctl bbr initcwnd 20" "$MOCK_LOG"
+assert_in "ip -4 route replace default nhid 12 proto static initcwnd 32 initrwnd 32" "$MOCK_LOG"
+assert_in "ip -6 route replace default nhid 13 proto ra initcwnd 32 initrwnd 32" "$MOCK_LOG"
+
+# 12. Config file + separate --initcwnd6/--initrwnd6 + OnBootSec=20s + IPv6 sysctl backup
+reset_case
+export XANMOD_NET_MEM_MB=964 XANMOD_NET_CPUS=1
+export MOCK_DEF4='default via 192.0.2.1 dev eth0 proto static'
+export MOCK_DEF6='default via fe80::1 dev eth0 proto ra'
+cat > "$TEST_DIR/config/config" <<'EOF'
+INITCWND=24
+INITRWND=24
+INITCWND6=20
+INITRWND6=20
+EOF
+bash "$SCRIPT" apply --initcwnd6 16 >/dev/null
+assert_in "ip -4 route replace default via 192.0.2.1 dev eth0 proto static initcwnd 24 initrwnd 24" "$MOCK_LOG"
+assert_in "ip -6 route replace default via fe80::1 dev eth0 proto ra initcwnd 16 initrwnd 20" "$MOCK_LOG"
+assert_in "OnBootSec=20s" "$XANMOD_NET_SYSTEMD_DIR/xanmod-net-tune.timer"
+assert_in "--initcwnd 24 --initrwnd 24 --initcwnd6 16 --initrwnd6 20" "$XANMOD_NET_SYSTEMD_DIR/xanmod-net-tune.service"
+assert_in "--initcwnd 24 --initrwnd 24 --initcwnd6 16 --initrwnd6 20" "$XANMOD_NET_IFUP_DIR/99-xanmod-net-tune"
+assert_in "net.ipv6.conf.all.accept_ra = 2" "$XANMOD_NET_STATE_DIR/net-baseline-backup/sysctl.before"
+export MOCK_DEF4='default via 192.0.2.1 dev eth0 proto static initcwnd 24 initrwnd 24'
+export MOCK_DEF6='default via fe80::1 dev eth0 proto ra initcwnd 16 initrwnd 20'
+export MOCK_QDISC="qdisc fq 8001: root refcnt 2 limit 20480p flow_limit 4096p"
+bash "$SCRIPT" audit --initcwnd6 16 >/dev/null
+
+# 13. Rollback strips initcwnd/initrwnd on default routes (preserving nhid) and removes managed files
+reset_case
+export XANMOD_NET_MEM_MB=964 XANMOD_NET_CPUS=1
+export MOCK_DEF4='default nhid 12 proto static initcwnd 32 initrwnd 32'
+export MOCK_DEF6='default via fe80::1 dev eth0 proto ra initcwnd lock 16 initrwnd 20'
+bash "$SCRIPT" apply >/dev/null
+: > "$MOCK_LOG"
+bash "$SCRIPT" rollback >/dev/null
+assert_in "ip -4 route replace default nhid 12 proto static" "$MOCK_LOG"
+assert_not_in "nhid 12 proto static initcwnd" "$MOCK_LOG"
+assert_in "ip -6 route replace default via fe80::1 dev eth0 proto ra" "$MOCK_LOG"
+assert_not_in "proto ra initcwnd" "$MOCK_LOG"
+[[ ! -e "$XANMOD_NET_SYSCTL_CONF" && ! -e "$XANMOD_NET_SYSTEMD_DIR/xanmod-net-tune.service" ]] || {
+    echo "FAIL: rollback left managed files behind" >&2
+    exit 1
+}
+
+# 14. Audit detects custom route attribute mismatch in routes.conf
+reset_case
+export XANMOD_NET_MEM_MB=460 XANMOD_NET_CPUS=1
+export MOCK_QDISC="qdisc fq 8001: root refcnt 2 limit 16384p flow_limit 2048p"
+export MOCK_DEF4='default via 192.0.2.1 dev eth0 initcwnd 32 initrwnd 32'
+printf '154.40.61.32/32 congctl bbr rto_min 50ms\n' > "$TEST_DIR/config/routes.conf"
+export MOCK_FIB_CUSTOM_OUT='154.40.61.32 via 192.0.2.1 dev eth0 congctl lock cubic rto_min lock 50ms'
+if bash "$SCRIPT" audit >/dev/null 2>&1; then
+    echo "FAIL: audit missed routes.conf congctl mismatch" >&2
     exit 1
 fi
 

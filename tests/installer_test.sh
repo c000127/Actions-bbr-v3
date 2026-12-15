@@ -80,6 +80,22 @@ case "$cmd" in
         ;;
     curl)
         [[ ${TEST_CURL_FAIL:-0} == 1 ]] && exit 22
+        if [[ ${TEST_CURL_PRIMARY_FAIL:-0} == 1 && "$*" == *"${TEST_CURL_PRIMARY_MATCH:-primary.invalid}"* ]]; then
+            exit 22
+        fi
+        curl_out=""
+        prev_arg=""
+        for arg in "$@"; do
+            if [[ "$prev_arg" == "-o" ]]; then
+                curl_out="$arg"
+                break
+            fi
+            prev_arg="$arg"
+        done
+        if [[ -n "$curl_out" ]]; then
+            printf '%s\n' "${TEST_CURL_SCRIPT_BODY:-echo CURL_FALLBACK_OK}" > "$curl_out"
+            exit 0
+        fi
         echo '[]'
         ;;
     jq)
@@ -206,7 +222,7 @@ reset_fixture() {
     rm -f "$BBRV3_SYSCTL_CONF" "$BBRV3_GRUB_CONFIG" "$TEST_DIR/algorithm" "$TEST_DIR/tee-content" "$TEST_DIR/dpkg-installed"
     rm -rf "$TEST_DIR/aggressive"
     rm -rf "$TEST_DIR/registry"
-    unset TEST_APT_UPDATE_FAIL TEST_APT_REMOVE_FAIL TEST_MISSING_DEP TEST_DPKG_FAIL TEST_DEB_FAIL TEST_CURL_FAIL TEST_WGET_FAIL TEST_TEE_FAIL TEST_ALGO TEST_QDISC TEST_BBR_VERSION TEST_SKYLINE_ACTIVE TEST_AVAILABLE TEST_SYSCTL_FAIL TEST_SYSCTL_OVERRIDE TEST_SYSTEMCTL_FAIL TEST_EXECUTE_START TEST_ARCH TEST_GRUB_FAIL TEST_GRUB_NO_CONFIG TEST_GRUB_NO_ENTRY TEST_GRUB_EMPTY TEST_GRUB_SUFFIX TEST_GRUB_STALE
+    unset TEST_APT_UPDATE_FAIL TEST_APT_REMOVE_FAIL TEST_MISSING_DEP TEST_DPKG_FAIL TEST_DEB_FAIL TEST_CURL_FAIL TEST_CURL_PRIMARY_FAIL TEST_CURL_PRIMARY_MATCH TEST_CURL_SCRIPT_BODY TEST_WGET_FAIL TEST_TEE_FAIL TEST_ALGO TEST_QDISC TEST_BBR_VERSION TEST_SKYLINE_ACTIVE TEST_AVAILABLE TEST_SYSCTL_FAIL TEST_SYSCTL_OVERRIDE TEST_SYSTEMCTL_FAIL TEST_EXECUTE_START TEST_ARCH TEST_GRUB_FAIL TEST_GRUB_NO_CONFIG TEST_GRUB_NO_ENTRY TEST_GRUB_EMPTY TEST_GRUB_SUFFIX TEST_GRUB_STALE BBRV3_NET_TUNE_URL BBRV3_NET_TUNE_FALLBACK_URL BBRV3_NET_TUNE_SCRIPT
 }
 
 run_installer() {
@@ -896,7 +912,7 @@ assert_output_contains '网络参数配置'
 assert_output_not_contains '无法下载配置脚本'
 echo 'PASS: menu 9 cancel exits submenu without downloading'
 
-# Menu 9: invokes local scripts/vps-net-tune.sh for audit
+# Menu 9: invokes local scripts/vps-net-tune.sh for status (2) and audit (3)
 reset_fixture
 export XANMOD_NET_ALLOW_NONROOT=1
 export XANMOD_NET_MEM_MB=460
@@ -906,4 +922,21 @@ mkdir -p "$XANMOD_NET_CONFIG_DIR"
 run_installer '9\n2\n\n0\n'
 assert_output_contains 'Kernel:'
 assert_output_contains 'Tier S'
-echo 'PASS: menu 9 invokes vps-net-tune.sh audit successfully'
+echo 'PASS: menu 9 option 2 (status) invokes vps-net-tune.sh successfully'
+
+run_installer '9\n3\n\n0\n'
+assert_output_contains 'Kernel:'
+echo 'PASS: menu 9 option 3 (audit) invokes vps-net-tune.sh successfully'
+
+# Menu 9: falls back from BBRV3_NET_TUNE_URL to BBRV3_NET_TUNE_FALLBACK_URL when primary curl fails
+reset_fixture
+cp "$ROOT_DIR/install.sh" "$TEST_DIR/standalone-install.sh"
+export TEST_CURL_PRIMARY_FAIL=1
+export TEST_CURL_PRIMARY_MATCH='https://primary.invalid/vps-net-tune.sh'
+export TEST_CURL_SCRIPT_BODY='echo NET_TUNE_FALLBACK_USED:$1'
+export BBRV3_NET_TUNE_URL='https://primary.invalid/vps-net-tune.sh'
+export BBRV3_NET_TUNE_FALLBACK_URL='https://fallback.invalid/vps-net-tune.sh'
+export BBRV3_NET_TUNE_SCRIPT="$TEST_DIR/missing-net-tune"
+printf '%b' '9\n1\n\n0\n' | timeout 15s bash "$TEST_DIR/standalone-install.sh" > "$TEST_DIR/output" 2>&1
+assert_output_contains 'NET_TUNE_FALLBACK_USED:apply'
+echo 'PASS: menu 9 falls back to secondary URL on primary failure'
