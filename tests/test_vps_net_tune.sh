@@ -71,6 +71,10 @@ case "$cmd" in
                     net.ipv4.tcp_mtu_probing) echo "${MOCK_MTU:-1}" ;;
                     net.ipv4.udp_rmem_min) echo "${MOCK_UDPR:-16384}" ;;
                     net.core.rmem_default) echo "${MOCK_RDEF:-524288}" ;;
+                    net.ipv4.tcp_keepalive_time) echo "${MOCK_KA_TIME:-300}" ;;
+                    net.ipv4.tcp_keepalive_intvl) echo "${MOCK_KA_INTVL:-15}" ;;
+                    net.ipv4.tcp_keepalive_probes) echo "${MOCK_KA_PROBES:-5}" ;;
+                    net.core.optmem_max) echo "${MOCK_OPTMAX:-131072}" ;;
                     *) echo "0" ;;
                 esac
                 ;;
@@ -114,7 +118,7 @@ export XANMOD_NET_BIN="$TEST_DIR/xanmod-net-tune"
 reset_case() {
     : > "$MOCK_LOG"
     rm -rf "$TEST_DIR/sysctl.d/"* "$TEST_DIR/config/"* "$TEST_DIR/state/"* "$TEST_DIR/systemd/"* "$TEST_DIR/ifup/"* "$TEST_DIR/xanmod-net-tune" "$TEST_DIR/mq_handle_1"
-    unset MOCK_DEF4 MOCK_DEF6 MOCK_NH_SPEC MOCK_NH_MAP MOCK_QDISC MOCK_CC MOCK_AVAIL MOCK_DQ MOCK_SKYLINE MOCK_FIB_HAS_CUSTOM MOCK_FIB_CUSTOM_OUT MOCK_SSI MOCK_THIN MOCK_NMS MOCK_MTU MOCK_UDPR MOCK_RDEF XANMOD_NET_MEM_MB XANMOD_NET_CPUS
+    unset MOCK_DEF4 MOCK_DEF6 MOCK_NH_SPEC MOCK_NH_MAP MOCK_QDISC MOCK_CC MOCK_AVAIL MOCK_DQ MOCK_SKYLINE MOCK_FIB_HAS_CUSTOM MOCK_FIB_CUSTOM_OUT MOCK_SSI MOCK_THIN MOCK_NMS MOCK_MTU MOCK_UDPR MOCK_RDEF MOCK_KA_TIME MOCK_KA_INTVL MOCK_KA_PROBES MOCK_OPTMAX XANMOD_NET_MEM_MB XANMOD_NET_CPUS
 }
 
 assert_in() { grep -Fq -- "$1" "$2" || { echo "FAIL: missing '$1' in $2" >&2; cat "$2" >&2; exit 1; }; }
@@ -128,6 +132,10 @@ assert_in "Tier S" "$XANMOD_NET_SYSCTL_CONF"
 assert_in "net.core.rmem_default = 524288" "$XANMOD_NET_SYSCTL_CONF"
 assert_in "net.core.rmem_max = 16777216" "$XANMOD_NET_SYSCTL_CONF"
 assert_in "net.ipv4.tcp_notsent_lowat = 262144" "$XANMOD_NET_SYSCTL_CONF"
+assert_in "net.core.optmem_max = 131072" "$XANMOD_NET_SYSCTL_CONF"
+assert_in "net.ipv4.tcp_keepalive_time = 300" "$XANMOD_NET_SYSCTL_CONF"
+assert_in "net.ipv4.tcp_keepalive_intvl = 15" "$XANMOD_NET_SYSCTL_CONF"
+assert_in "net.ipv4.tcp_keepalive_probes = 5" "$XANMOD_NET_SYSCTL_CONF"
 assert_in "net.ipv4.udp_rmem_min = 16384" "$XANMOD_NET_SYSCTL_CONF"
 assert_in "net.ipv4.tcp_congestion_control = bbr" "$XANMOD_NET_SYSCTL_CONF"
 assert_in "tc qdisc replace dev eth0 root fq limit 16384 flow_limit 2048" "$MOCK_LOG"
@@ -308,6 +316,17 @@ printf '154.40.61.32/32 congctl bbr rto_min 50ms\n' > "$TEST_DIR/config/routes.c
 export MOCK_FIB_CUSTOM_OUT='154.40.61.32 via 192.0.2.1 dev eth0 congctl lock cubic rto_min lock 50ms'
 if bash "$SCRIPT" audit >/dev/null 2>&1; then
     echo "FAIL: audit missed routes.conf congctl mismatch" >&2
+    exit 1
+fi
+
+# 15. Audit catches stale default tcp_keepalive_time (7200s)
+reset_case
+export XANMOD_NET_MEM_MB=460 XANMOD_NET_CPUS=1
+export MOCK_QDISC="qdisc fq 8001: root refcnt 2 limit 16384p flow_limit 2048p"
+export MOCK_DEF4='default via 192.0.2.1 dev eth0 initcwnd 32 initrwnd 32'
+export MOCK_KA_TIME=7200
+if bash "$SCRIPT" audit >/dev/null 2>&1; then
+    echo "FAIL: audit missed stale tcp_keepalive_time=7200" >&2
     exit 1
 fi
 

@@ -461,7 +461,7 @@ net.core.netdev_max_backlog = ${NETDEV_BACKLOG}
 net.core.netdev_budget = 600
 net.core.netdev_budget_usecs = 8000
 net.core.somaxconn = ${SOMAXCONN}
-net.core.optmem_max = 65536
+net.core.optmem_max = 131072
 net.core.rmem_default = ${BUF_DEF}
 net.core.wmem_default = ${BUF_DEF}
 net.core.rmem_max = ${eff_buf_max}
@@ -490,6 +490,9 @@ net.ipv4.tcp_moderate_rcvbuf = 1
 net.ipv4.tcp_rfc1337 = 1
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 5
 net.ipv4.ip_local_port_range = 10000 65535
 EOF
 }
@@ -801,7 +804,7 @@ cmd_status() {
     cpus=$(detect_cpus)
     compute_tier "$mem_mb"
 
-    local cc avail dq ssi thin nomets mtu ecn tfo lowat udpr rdef rmax backlog
+    local cc avail dq ssi thin nomets mtu ecn tfo lowat udpr rdef rmax optmax backlog ka_time ka_intvl ka_probes
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)
     avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo unknown)
     dq=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)
@@ -815,15 +818,19 @@ cmd_status() {
     udpr=$(sysctl -n net.ipv4.udp_rmem_min 2>/dev/null || echo ?)
     rdef=$(sysctl -n net.core.rmem_default 2>/dev/null || echo ?)
     rmax=$(sysctl -n net.core.rmem_max 2>/dev/null || echo ?)
+    optmax=$(sysctl -n net.core.optmem_max 2>/dev/null || echo ?)
     backlog=$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || echo ?)
+    ka_time=$(sysctl -n net.ipv4.tcp_keepalive_time 2>/dev/null || echo ?)
+    ka_intvl=$(sysctl -n net.ipv4.tcp_keepalive_intvl 2>/dev/null || echo ?)
+    ka_probes=$(sysctl -n net.ipv4.tcp_keepalive_probes 2>/dev/null || echo ?)
 
     printf 'Kernel: %s | RAM: %sMiB (Tier %s) | CPUs: %s\n' "$(uname -r 2>/dev/null || echo unknown)" "$mem_mb" "$TIER" "$cpus"
     printf 'CC: %s (available: %s) | default_qdisc: %s | skyline: %s\n' \
         "$cc" "$avail" "$dq" "$(skyline_active && echo active || echo inactive)"
-    printf 'Buffers: rmem_def=%s rmem_max=%s udp_rmem_min=%s backlog=%s notsent_lowat=%s\n' \
-        "$rdef" "$rmax" "$udpr" "$backlog" "$lowat"
-    printf 'TCP flags: slow_start_after_idle=%s thin_linear=%s no_metrics_save=%s mtu_probing=%s ecn=%s tfo=%s\n' \
-        "$ssi" "$thin" "$nomets" "$mtu" "$ecn" "$tfo"
+    printf 'Buffers: rmem_def=%s rmem_max=%s optmem_max=%s udp_rmem_min=%s backlog=%s notsent_lowat=%s\n' \
+        "$rdef" "$rmax" "$optmax" "$udpr" "$backlog" "$lowat"
+    printf 'TCP flags: slow_start_after_idle=%s thin_linear=%s no_metrics_save=%s mtu_probing=%s ecn=%s tfo=%s keepalive=%s/%s/%s\n' \
+        "$ssi" "$thin" "$nomets" "$mtu" "$ecn" "$tfo" "$ka_time" "$ka_intvl" "$ka_probes"
 
     [[ "$dq" == "fq" ]] || { warn "drift: default_qdisc=$dq (expected fq)"; drift=1; }
     [[ "$ssi" == "0" ]] || { warn "drift: tcp_slow_start_after_idle=$ssi (expected 0)"; drift=1; }
@@ -831,6 +838,7 @@ cmd_status() {
     [[ "$nomets" == "1" ]] || { warn "drift: tcp_no_metrics_save=$nomets (expected 1)"; drift=1; }
     [[ "$mtu" == "1" ]] || { warn "drift: tcp_mtu_probing=$mtu (expected 1)"; drift=1; }
     [[ "$udpr" =~ ^[0-9]+$ && "$udpr" -ge 16384 ]] || { warn "drift: udp_rmem_min=$udpr (expected >=16384)"; drift=1; }
+    [[ "$ka_time" =~ ^[0-9]+$ && "$ka_time" -ge 60 && "$ka_time" -le 600 ]] || { warn "drift: tcp_keepalive_time=$ka_time (expected 60..600)"; drift=1; }
     if (( mem_mb <= 600 )) && [[ "$rdef" =~ ^[0-9]+$ ]] && (( rdef > 2097152 )); then
         warn "drift: rmem_default=$rdef exceeds tier limit for ${mem_mb}MiB RAM"
         drift=1
