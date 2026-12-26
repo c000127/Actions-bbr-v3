@@ -518,6 +518,7 @@ download_and_install() {
     echo "  已安装的其他内核会保留，以便重启后回退。"
     if ! "${SUDO[@]}" dpkg -i "$DOWNLOAD_DIR"/linux-*.deb; then
         echo -e "${UI_RED}安装未完成，未执行旧内核清理；请检查上方 dpkg 输出和 GRUB 菜单。${UI_RESET}"
+        echo -e "${UI_YELLOW}若提示缺少依赖，可执行 sudo apt-get install -f 后重试。${UI_RESET}"
         return 1
     fi
 
