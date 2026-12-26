@@ -217,9 +217,11 @@ jobs:
           echo "准备内核配置..."
           make defconfig 2>&1 | tail -3
           scripts/config --enable TCP_CONG_BBR
-          scripts/config --enable DEFAULT_TCP_CONG_BBR
+          scripts/config --enable DEFAULT_BBR
+          scripts/config --set-str DEFAULT_TCP_CONG bbr
           scripts/config --enable NET_SCH_FQ
-          scripts/config --enable DEFAULT_NET_SCH_FQ
+          scripts/config --enable DEFAULT_FQ
+          scripts/config --set-str DEFAULT_NET_SCH fq
           make olddefconfig 2>&1 | tail -3
 
           # 尝试只编译 tcp_bbr.c（不编译整个内核，节省时间）
@@ -266,14 +268,34 @@ jobs:
           echo ""
           echo "--- 检查 BBRv3 依赖的内核符号 ---"
 
-          # 从 BBRv3 源码中提取调用的内核函数
-          V3_FUNCS=$(grep -oP '\b(tcp_|inet_csk_|tcp_snd_cwnd|tcp_snd_cwnd_set|WRITE_ONCE|READ_ONCE|minmax_|bbr_)\w+' \
+          # 从 BBRv3 源码中提取调用的外部内核 API 符号（先剔除预处理行，并排除 tcp_bbr.c 自身定义及 static bbr_* 函数）
+          V3_FUNCS=$(grep -v '^[[:space:]]*#' net/ipv4/tcp_bbr.c 2>/dev/null \
+            | grep -oP '\b(tcp_|inet_csk_|minmax_)\w+|\b(WRITE_ONCE|READ_ONCE)\b' \
+            | sort -u || true)
+          LOCAL_DEFS=$(grep -oP '(?:^static\b[^;={}()]*\b|^\s*enum\s+|BTF_KFUNCS_START\()\K\b(?:tcp_|inet_csk_|minmax_)\w+' \
             net/ipv4/tcp_bbr.c 2>/dev/null | sort -u || true)
+          if [[ -n "$V3_FUNCS" && -n "$LOCAL_DEFS" ]]; then
+            V3_FUNCS=$(grep -Fxv -f <(printf '%s\n' "$LOCAL_DEFS") <<< "$V3_FUNCS" || true)
+          fi
+
+          shopt -s nullglob
+          SEARCH_FILES=(
+            include/net/*.h
+            include/linux/*.h
+            include/uapi/linux/*.h
+            net/ipv4/*.h
+          )
+          for tcp_file in net/ipv4/tcp*.c; do
+            if [[ "$tcp_file" != "net/ipv4/tcp_bbr.c" ]]; then
+              SEARCH_FILES+=("$tcp_file")
+            fi
+          done
+          shopt -u nullglob
 
           MISSING_SYMS=""
           for func in $V3_FUNCS; do
-            # 在内核头文件中搜索符号定义
-            if ! grep -rq "$func" include/net/tcp.h include/linux/*.h net/ipv4/tcp*.c 2>/dev/null; then
+            # 在内核头文件与非 BBR TCP 实现中整词搜索符号定义（排除 tcp_bbr.c 自身以免自匹配）
+            if [[ ${#SEARCH_FILES[@]} -eq 0 ]] || ! grep -Fqw "$func" "${SEARCH_FILES[@]}" 2>/dev/null; then
               MISSING_SYMS="$MISSING_SYMS $func"
             fi
           done
@@ -303,14 +325,24 @@ jobs:
           echo "--- 检查 BTF kfunc 兼容性 ---"
           if grep -q 'BTF_KFUNCS_START' net/ipv4/tcp_bbr.c; then
             echo "BBRv3 使用 BTF kfunc 注册"
-            # 检查 kfunc 是否在内核中定义
+            if compgen -G "include/linux/btf*.h" >/dev/null && \
+               grep -Fqw 'register_btf_kfunc_id_set' include/linux/btf*.h 2>/dev/null; then
+              echo "✅ 内核支持 register_btf_kfunc_id_set"
+            else
+              echo "⚠️ 内核缺少 register_btf_kfunc_id_set"
+              ISSUES_FOUND=$((ISSUES_FOUND + 1))
+              ISSUE_LIST="$ISSUE_LIST 缺少BTF_kfunc支持"
+            fi
+            # 检查 kfunc 是否在 tcp_bbr.c（排除 BTF_ID_FLAGS 注册行自身）或外部内核文件中定义
             KFUNCS=$(grep -oP 'BTF_ID_FLAGS\(func,\s*\K\w+' net/ipv4/tcp_bbr.c 2>/dev/null || true)
             for kf in $KFUNCS; do
-              if grep -rq "$kf" include/net/tcp.h net/ipv4/tcp*.c 2>/dev/null; then
+              if awk -v k="$kf" '!/BTF_ID_FLAGS/ && $0 ~ ("(^|[^[:alnum:]_])" k "([^[:alnum:]_]|$)") { found=1; exit 0 } END { exit !found }' net/ipv4/tcp_bbr.c || \
+                 { [[ ${#SEARCH_FILES[@]} -gt 0 ]] && grep -Fqw "$kf" "${SEARCH_FILES[@]}" 2>/dev/null; }; then
                 echo "  ✅ $kf"
               else
-                echo "  ⚠️ $kf (未在内核中找到定义)"
+                echo "  ⚠️ $kf (未在内核或 BBR 源码中找到定义)"
                 ISSUES_FOUND=$((ISSUES_FOUND + 1))
+                ISSUE_LIST="$ISSUE_LIST 缺失kfunc:$kf"
               fi
             done
           fi

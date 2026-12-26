@@ -5,55 +5,21 @@ on:
   push:
     paths:
       - install.sh
-      - tests/installer_test.sh
-      - tests/compatibility_workflow_test.py
-      - tests/test_aggressive_profile.py
-      - tests/test_build_profiles.py
-      - tests/test_pair_build.py
-      - tests/test_pair_workflow.py
-      - tests/test_build_provenance.py
-      - tests/test_release_assets.py
-      - tests/test_benchmark_summary.py
-      - tests/test_vps_net_tune.sh
-      - tests/bench-bbr-loss.sh
-      - tests/build-bbraggr-module.sh
-      - tests/summarize-bbr-loss.py
-      - scripts/apply-aggressive-bbr.py
+      - optimize-config.ps1
+      - x86-64*.config
       - scripts/vps-net-tune.sh
-      - scripts/plan-pair-build.py
-      - scripts/build_provenance.py
-      - .github/workflows/CompatibilityTest.yml
-      - .github/workflows/build.yml
-      - .github/workflows/build-pair.yml
-      - x86-64.config
-      - x86-64-aggressive.config
-      - .github/workflows/installer-test.yml
+      - scripts/*.py
+      - tests/*
+      - .github/workflows/*
   pull_request:
     paths:
       - install.sh
-      - tests/installer_test.sh
-      - tests/compatibility_workflow_test.py
-      - tests/test_aggressive_profile.py
-      - tests/test_build_profiles.py
-      - tests/test_pair_build.py
-      - tests/test_pair_workflow.py
-      - tests/test_build_provenance.py
-      - tests/test_release_assets.py
-      - tests/test_benchmark_summary.py
-      - tests/test_vps_net_tune.sh
-      - tests/bench-bbr-loss.sh
-      - tests/build-bbraggr-module.sh
-      - tests/summarize-bbr-loss.py
-      - scripts/apply-aggressive-bbr.py
+      - optimize-config.ps1
+      - x86-64*.config
       - scripts/vps-net-tune.sh
-      - scripts/plan-pair-build.py
-      - scripts/build_provenance.py
-      - .github/workflows/CompatibilityTest.yml
-      - .github/workflows/build.yml
-      - .github/workflows/build-pair.yml
-      - x86-64.config
-      - x86-64-aggressive.config
-      - .github/workflows/installer-test.yml
+      - scripts/*.py
+      - tests/*
+      - .github/workflows/*
 
 permissions:
   contents: read
@@ -71,6 +37,30 @@ jobs:
           bash -n tests/test_vps_net_tune.sh
           bash -n tests/bench-bbr-loss.sh
           bash -n tests/build-bbraggr-module.sh
+          python3 -m py_compile scripts/*.py tests/*.py
+          python3 -c '
+          import pathlib
+          workflows = sorted(pathlib.Path(".github/workflows").glob("*.y*ml"))
+          assert workflows, "No workflow YAML files found"
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+          for wf in workflows:
+              text = wf.read_text(encoding="utf-8")
+              assert "\t" not in text, f"Tab indentation found in {wf}"
+              if yaml is not None:
+                  data = yaml.safe_load(text)
+                  assert isinstance(data, dict) and "jobs" in data, f"Invalid workflow structure in {wf}"
+                  assert "name" in data and ("on" in data or True in data), f"Missing top-level keys in {wf}"
+              else:
+                  lines = text.splitlines()
+                  assert any(line.startswith("name:") for line in lines), f"Missing name: in {wf}"
+                  assert any(line.startswith("on:") for line in lines), f"Missing on: in {wf}"
+                  assert any(line.startswith("jobs:") for line in lines), f"Missing jobs: in {wf}"
+                  assert any(line.strip().startswith("steps:") for line in lines), f"Missing steps: in {wf}"
+          print(f"Validated {len(workflows)} workflow YAML files (pyyaml={yaml is not None})")
+          '
           bash tests/installer_test.sh
           bash tests/test_vps_net_tune.sh
           python3 tests/compatibility_workflow_test.py

@@ -568,6 +568,7 @@ assert_log_contains 'dpkg -i '
 assert_log_not_contains 'apt-get remove'
 assert_log_not_contains 'tee '
 assert_output_contains '安装未完成，未执行旧内核清理'
+assert_output_contains 'apt-get install -f'
 echo 'PASS: failed installation preserves the existing kernel and configuration'
 
 reset_fixture

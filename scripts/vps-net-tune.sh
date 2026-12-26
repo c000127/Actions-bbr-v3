@@ -149,14 +149,37 @@ skyline_active() {
 }
 
 other_sysctl_pins_non_bbr_cc() {
-    local f val=""
-    [[ -d "$SYSCTL_DIR" ]] || return 1
-    for f in "$SYSCTL_DIR"/*.conf; do
-        [[ -f "$f" ]] || continue
-        [[ "$f" == "$SYSCTL_CONF" ]] && continue
+    local f line val=""
+    local -a files=()
+    if [[ "$SYSCTL_DIR" == "/etc/sysctl.d" && -f /etc/sysctl.conf ]]; then
+        files+=("/etc/sysctl.conf")
+    fi
+    if [[ -d "$SYSCTL_DIR" ]]; then
+        while IFS= read -r f; do
+            [[ -n "$f" && -f "$f" ]] || continue
+            [[ "$f" == "$SYSCTL_CONF" ]] && continue
+            files+=("$f")
+        done < <(
+            (
+                export LC_ALL=C
+                shopt -s nullglob
+                for f in "$SYSCTL_DIR"/*.conf; do
+                    printf '%s\n' "$f"
+                done
+            ) | LC_ALL=C sort
+        )
+    fi
+    [[ ${#files[@]} -gt 0 ]] || return 1
+    for f in "${files[@]}"; do
         while IFS= read -r line; do
             val=$line
-        done < <(awk -F= '/^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2}' "$f" 2>/dev/null || true)
+        done < <(awk -F= '/^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=/{
+            v = $2
+            for (i = 3; i <= NF; i++) v = v "=" $i
+            sub(/[#;].*$/, "", v)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+            if (v != "") print v
+        }' "$f" 2>/dev/null || true)
     done
     if [[ -n "$val" && "$val" != "bbr" ]]; then
         printf '%s\n' "$val"
@@ -506,6 +529,9 @@ apply_sysctl() {
         return 0
     fi
     sysctl -p "$SYSCTL_CONF" >/dev/null 2>&1 || warn "some sysctl keys were skipped on this kernel"
+    if [[ "$SYSCTL_DIR" == "/etc/sysctl.d" || "${XANMOD_NET_RUN_SYSCTL_SYSTEM:-0}" == "1" ]]; then
+        sysctl --system >/dev/null 2>&1 || true
+    fi
     log "applied sysctl baseline ($SYSCTL_CONF, Tier $TIER, CC=$target_cc)"
 }
 
@@ -589,14 +615,32 @@ tune_default_routes_family() {
 }
 
 ipv6_expected() {
-    local dis=1 ra_all=0 ra_def=0 has_global=""
+    local dis=1 ra_all=0 ra_def=0 has_global="" f iface ra_if
     [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && dis=$(</proc/sys/net/ipv6/conf/all/disable_ipv6)
     [[ "$dis" == "0" ]] || return 1
     has_global=$(ip -6 addr show scope global 2>/dev/null || true)
     [[ -n "$has_global" ]] && return 0
     [[ -r /proc/sys/net/ipv6/conf/all/accept_ra ]] && ra_all=$(</proc/sys/net/ipv6/conf/all/accept_ra)
     [[ -r /proc/sys/net/ipv6/conf/default/accept_ra ]] && ra_def=$(</proc/sys/net/ipv6/conf/default/accept_ra)
-    (( ra_all == 1 || ra_all == 2 || ra_def == 1 || ra_def == 2 ))
+    if [[ "$ra_all" =~ ^[0-9]+$ ]] && (( 10#$ra_all == 1 || 10#$ra_all == 2 )); then
+        return 0
+    fi
+    if [[ "$ra_def" =~ ^[0-9]+$ ]] && (( 10#$ra_def == 1 || 10#$ra_def == 2 )); then
+        return 0
+    fi
+    for f in /proc/sys/net/ipv6/conf/*/accept_ra; do
+        [[ -r "$f" ]] || continue
+        iface=${f%/accept_ra}
+        iface=${iface##*/}
+        case "$iface" in
+            lo|all|default) continue ;;
+        esac
+        ra_if=$(<"$f")
+        if [[ "$ra_if" =~ ^[0-9]+$ ]] && (( 10#$ra_if == 1 || 10#$ra_if == 2 )); then
+            return 0
+        fi
+    done
+    return 1
 }
 
 tune_default_routes() {
@@ -663,8 +707,8 @@ tune_custom_routes() {
         [[ -n "$line" ]] || continue
         read -r target rest <<< "$line"
         [[ -n "$target" && -n "$rest" ]] || continue
-        # iproute2 prints `rto_min lock 50ms`, whereas `ip route replace` expects `rto_min 50ms`
-        rest=${rest//rto_min lock /rto_min }
+        # iproute2 prints `congctl|initcwnd|initrwnd|rto_min lock <val>`, whereas `ip route replace` expects `<attr> <val>`
+        rest=$(sed -E 's/(congctl|initcwnd|initrwnd|rto_min) lock /\1 /g' <<< "$rest")
         if [[ "$target" == *:* ]]; then
             fam="-6"; gw="$def6_gw"; dev="$def6_dev"; onlink="$def6_onlink"
         else
@@ -703,6 +747,11 @@ install_persistence() {
         fi
     fi
 
+    local qdisc_arg=""
+    if [[ $PRESERVE_QDISC -eq 1 && ! -f "$PRESERVE_QDISC_FLAG" ]]; then
+        qdisc_arg=" --preserve-qdisc"
+    fi
+
     local service_body timer_body ifup_body
     service_body=$(cat <<EOF
 ${MARKER}
@@ -714,7 +763,7 @@ Before=skyline-speeder-enable.service
 
 [Service]
 Type=oneshot
-ExecStart=${SELF_BIN} reconcile --wait-boot --initcwnd ${INITCWND} --initrwnd ${INITRWND} --initcwnd6 ${INITCWND6} --initrwnd6 ${INITRWND6}
+ExecStart=${SELF_BIN} reconcile --wait-boot --initcwnd ${INITCWND} --initrwnd ${INITRWND} --initcwnd6 ${INITCWND6} --initrwnd6 ${INITRWND6}${qdisc_arg}
 
 [Install]
 WantedBy=multi-user.target
@@ -740,7 +789,7 @@ EOF
 ${MARKER}
 [ "\${IFACE:-lo}" = "lo" ] && exit 0
 [ -x "${SELF_BIN}" ] || exit 0
-"${SELF_BIN}" reconcile --initcwnd ${INITCWND} --initrwnd ${INITRWND} --initcwnd6 ${INITCWND6} --initrwnd6 ${INITRWND6} >/dev/null 2>&1 || true
+"${SELF_BIN}" reconcile --initcwnd ${INITCWND} --initrwnd ${INITRWND} --initcwnd6 ${INITCWND6} --initrwnd6 ${INITRWND6}${qdisc_arg} >/dev/null 2>&1 || true
 EOF
 )
 
@@ -838,6 +887,7 @@ cmd_status() {
     [[ "$nomets" == "1" ]] || { warn "drift: tcp_no_metrics_save=$nomets (expected 1)"; drift=1; }
     [[ "$mtu" == "1" ]] || { warn "drift: tcp_mtu_probing=$mtu (expected 1)"; drift=1; }
     [[ "$udpr" =~ ^[0-9]+$ && "$udpr" -ge 16384 ]] || { warn "drift: udp_rmem_min=$udpr (expected >=16384)"; drift=1; }
+    [[ "$optmax" =~ ^[0-9]+$ && "$optmax" -ge 131072 ]] || { warn "drift: optmem_max=$optmax (expected >=131072)"; drift=1; }
     [[ "$ka_time" =~ ^[0-9]+$ && "$ka_time" -ge 60 && "$ka_time" -le 600 ]] || { warn "drift: tcp_keepalive_time=$ka_time (expected 60..600)"; drift=1; }
     if (( mem_mb <= 600 )) && [[ "$rdef" =~ ^[0-9]+$ ]] && (( rdef > 2097152 )); then
         warn "drift: rmem_default=$rdef exceeds tier limit for ${mem_mb}MiB RAM"
@@ -940,7 +990,17 @@ cmd_status() {
             norm_rest=$(sed -E 's/(congctl|initcwnd|initrwnd|rto_min) lock /\1 /g' <<< "$rest")
             for attr in congctl initcwnd initrwnd rto_min; do
                 val=$(awk -v k="$attr" '{for(i=1;i<=NF;i++) if($i==k && (i+1)<=NF) {print $(i+1); exit}}' <<< "$norm_rest")
-                if [[ -n "$val" ]] && ! grep -qE "(^| )${attr} (lock )?${val}( |$)" <<< "$cur_route"; then
+                if [[ -n "$val" ]] && ! awk -v k="$attr" -v v="$val" '
+                    {
+                        for (i = 1; i <= NF; i++) {
+                            if ($i == k) {
+                                if ((i + 1) <= NF && $(i + 1) == "lock" && (i + 2) <= NF && $(i + 2) == v) found = 1
+                                else if ((i + 1) <= NF && $(i + 1) == v) found = 1
+                            }
+                        }
+                    }
+                    END { exit(found ? 0 : 1) }
+                ' <<< "$cur_route"; then
                     warn "drift: custom route ${target} attribute mismatch (${attr} ${val})"
                     drift=1
                 fi
