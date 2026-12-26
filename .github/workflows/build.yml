@@ -157,7 +157,12 @@ jobs:
 
           # 辅助函数：获取 GitHub 最新 release tag（去掉 v 前缀）
           gh_latest() {
-            curl -sf -H "${GH_API}" "https://api.github.com/repos/$1/releases/latest" | jq -r .tag_name | tr -d 'v'
+            local tag
+            tag=$(curl -sfL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 30 \
+              -H "${GH_API}" "https://api.github.com/repos/$1/releases/latest" \
+              | jq -r '.tag_name // empty') || return 1
+            [[ -n "$tag" && "$tag" != "null" ]] || return 1
+            printf '%s\n' "${tag#v}"
           }
 
           # ===== 1. GCC 14 =====
@@ -177,11 +182,20 @@ jobs:
 
           # ===== 2. ccache（最新版编译缓存）=====
           echo "===== [2/5] ccache ====="
-          if CCACHE_VER=$(gh_latest ccache/ccache) && [ -n "${CCACHE_VER}" ]; then
+          if CCACHE_JSON=$(curl -sfL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 30 \
+              -H "${GH_API}" "https://api.github.com/repos/ccache/ccache/releases/latest") && \
+             CCACHE_TAG=$(jq -r '.tag_name // empty' <<< "$CCACHE_JSON") && \
+             [[ -n "${CCACHE_TAG}" && "${CCACHE_TAG}" != "null" ]]; then
+            CCACHE_VER="${CCACHE_TAG#v}"
+            CCACHE_ARCH="$(uname -m)"
+            CCACHE_URL=$(jq -r --arg ver "$CCACHE_VER" --arg arch "$CCACHE_ARCH" \
+              '([(.assets // [])[] | .browser_download_url? // empty | select(endswith("/ccache-" + $ver + "-linux-" + $arch + "-glibc.tar.xz"))][0]
+                // [(.assets // [])[] | .browser_download_url? // empty | select(endswith("/ccache-" + $ver + "-linux-" + $arch + ".tar.xz"))][0]
+                // empty)' <<< "$CCACHE_JSON") || CCACHE_URL=""
             echo "升级 ccache → ${CCACHE_VER}"
             mkdir -p /tmp/ccache-install
-            if curl -fL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-linux-$(uname -m).tar.xz" \
-              -o /tmp/ccache.tar.xz; then
+            if [[ -n "${CCACHE_URL}" ]] && curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
+              "${CCACHE_URL}" -o /tmp/ccache.tar.xz; then
               tar -xJf /tmp/ccache.tar.xz -C /tmp/ccache-install --strip-components=1
               sudo install -m 755 /tmp/ccache-install/ccache /usr/bin/ccache
               for prog in gcc g++ cc c++ gcc-14 g++-14; do
@@ -200,9 +214,13 @@ jobs:
           # ===== 3. pahole/dwarves（最新版 BTF 生成工具）=====
           echo "===== [3/5] pahole/dwarves ====="
           # acmel/dwarves 没有 GitHub Releases，使用 git tags 获取最新版本
-          if PAHOLE_VER=$(curl -sf -H "${GH_API}" "https://api.github.com/repos/acmel/dwarves/tags?per_page=1" | jq -r '.[0].name' | tr -d 'v') && [ -n "${PAHOLE_VER}" ] && [ "${PAHOLE_VER}" != "null" ]; then
+          if PAHOLE_TAG=$(curl -sfL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 30 \
+              -H "${GH_API}" "https://api.github.com/repos/acmel/dwarves/tags?per_page=1" \
+              | jq -r '.[0].name // empty') && \
+             [[ -n "${PAHOLE_TAG}" && "${PAHOLE_TAG}" != "null" ]]; then
+            PAHOLE_VER="${PAHOLE_TAG#v}"
             echo "升级 pahole → ${PAHOLE_VER}"
-            if git clone --depth=1 --branch "v${PAHOLE_VER}" https://github.com/acmel/dwarves.git /tmp/dwarves 2>&1; then
+            if git -c advice.detachedHead=false clone --depth=1 --branch "${PAHOLE_TAG}" https://github.com/acmel/dwarves.git /tmp/dwarves 2>&1; then
               cmake -S /tmp/dwarves -B /tmp/dwarves/build \
                 -DCMAKE_INSTALL_PREFIX=/usr -D__LIB=lib -DCMAKE_BUILD_TYPE=Release
               make -C /tmp/dwarves/build -j"$(nproc)"
@@ -221,7 +239,8 @@ jobs:
           echo "===== [4/5] zstd ====="
           if ZSTD_VER=$(gh_latest facebook/zstd) && [ -n "${ZSTD_VER}" ]; then
             echo "升级 zstd → ${ZSTD_VER}"
-            if curl -fL "https://github.com/facebook/zstd/releases/download/v${ZSTD_VER}/zstd-${ZSTD_VER}.tar.gz" \
+            if curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
+              "https://github.com/facebook/zstd/releases/download/v${ZSTD_VER}/zstd-${ZSTD_VER}.tar.gz" \
               | tar -xz -C /tmp; then
               make -C "/tmp/zstd-${ZSTD_VER}" -j"$(nproc)"
               sudo make -C "/tmp/zstd-${ZSTD_VER}" install PREFIX=/usr
@@ -239,7 +258,8 @@ jobs:
           echo "===== [5/5] lz4 ====="
           if LZ4_VER=$(gh_latest lz4/lz4) && [ -n "${LZ4_VER}" ]; then
             echo "升级 lz4 → ${LZ4_VER}"
-            if curl -fL "https://github.com/lz4/lz4/releases/download/v${LZ4_VER}/lz4-${LZ4_VER}.tar.gz" \
+            if curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
+              "https://github.com/lz4/lz4/releases/download/v${LZ4_VER}/lz4-${LZ4_VER}.tar.gz" \
               | tar -xz -C /tmp; then
               make -C "/tmp/lz4-${LZ4_VER}" -j"$(nproc)"
               sudo make -C "/tmp/lz4-${LZ4_VER}" install PREFIX=/usr
@@ -285,8 +305,8 @@ jobs:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
           # 配置在缓存恢复之后执行，确保设置不被旧缓存覆盖
-          # 单次 depend_mode 编译约 1.5~1.8 GiB，3G 足够容纳一次完整构建加增量余量
-          ccache --max-size=3G
+          # 单次 DEBUG_INFO_BTF=y 编译约 2.6 GiB，5G 可容纳完整构建与增量更新且不发生构建中驱逐
+          ccache --max-size=5G
           # 按文件内容校验编译器（避免路径变化导致缓存失效）
           ccache --set-config=compiler_check=content
           # 启用压缩，节省缓存空间（level 6 压缩率/速度平衡）
@@ -304,7 +324,7 @@ jobs:
           # 清除旧统计，确保本次构建的命中率数据准确
           ccache -z
           echo "ccache 配置完成:"
-          ccache -p | grep -E 'max_size|compression|depend_mode|sloppiness|direct_mode'
+          ccache -p | grep -E 'max_size|compression|depend_mode|sloppiness|direct_mode' || true
 
       - name: ⬇️ 下载 XanMod 内核源代码
         run: |
@@ -419,9 +439,10 @@ jobs:
 
           scripts/config --disable SYSTEM_TRUSTED_KEYS
           scripts/config --disable SYSTEM_REVOCATION_KEYS
-          # Each build has a distinct kernel release, so reinstalling a changed
-          # build cannot replace modules for the currently running kernel.
-          scripts/config --set-str LOCALVERSION "${BUILD_SUFFIX}${PROFILE_SUFFIX}"
+          # Keep CONFIG_LOCALVERSION empty in .config so include/generated/autoconf.h
+          # stays invariant across runs for ccache; pass per-run LOCALVERSION at make time.
+          scripts/config --disable LOCALVERSION_AUTO
+          scripts/config --set-str LOCALVERSION ""
 
           # === 编译性能优化：使用 ZSTD 替代 XZ 压缩（压缩速度快 3 倍，解压更快） ===
           scripts/config --disable KERNEL_XZ
@@ -571,14 +592,16 @@ jobs:
             'CONFIG_DEBUG_INFO_BTF=y'; do
             grep -Fxq "$required" .config || { echo "::error::必需的内核配置未生效: $required"; exit 1; }
           done
-          grep -Fxq "CONFIG_LOCALVERSION=\"${BUILD_SUFFIX}${PROFILE_SUFFIX}\"" .config || { echo "::error::构建标识未生效"; exit 1; }
+          grep -Fxq 'CONFIG_LOCALVERSION=""' .config || { echo "::error::配置标识未生效"; exit 1; }
+          KERNEL_RELEASE=$(make -s LOCALVERSION="${BUILD_SUFFIX}${PROFILE_SUFFIX}" kernelrelease)
+          [[ "$KERNEL_RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?-b[0-9a-f]{10}r[0-9a-f]+a[0-9]+(-aggressive)?-xanmod[0-9]+$ ]] || {
+            echo "::error::内核版本标识不正确: $KERNEL_RELEASE"
+            exit 1
+          }
 
           if [ "$PROFILE" = "aggressive" ]; then
             grep -Fxq 'CONFIG_TCP_CONG_BBR=y' .config || { echo "::error::激进版 BBR 未内置"; exit 1; }
             grep -q 'BBRV3_AGGRESSIVE_PROFILE' net/ipv4/tcp_bbr.c || { echo "::error::激进版源码补丁未生效"; exit 1; }
-            # 明确 LOCALVERSION 以避免源码修改时附加 SCM 标记；XanMod 的
-            # localversion 文件随后追加 -xanmodN，故名称为 -aggressive-xanmodN。
-            KERNEL_RELEASE=$(make -s LOCALVERSION= kernelrelease)
             [[ "$KERNEL_RELEASE" =~ -aggressive-xanmod[0-9]+$ ]] || { echo "::error::激进版内核版本标识不正确: $KERNEL_RELEASE"; exit 1; }
           fi
 
@@ -611,6 +634,7 @@ jobs:
           KBUILD_BUILD_TIMESTAMP: ''
           KBUILD_BUILD_USER: c000127
           KBUILD_BUILD_HOST: github
+          LOCALVERSION: ${{ env.BUILD_SUFFIX }}${{ env.PROFILE_SUFFIX }}
           # 使用 zstd 压缩 .deb 内部数据（压缩快、体积小）
           KDEB_COMPRESS: zstd
         run: |
@@ -619,13 +643,13 @@ jobs:
           # -pipe: 使用管道替代临时文件传递编译阶段数据
           # -j$(nproc): 充分利用所有 CPU 核心
           if [ "$PROFILE" = "aggressive" ]; then
-            make bindeb-pkg -j$(nproc) LOCALVERSION= \
+            make bindeb-pkg -j$(nproc) LOCALVERSION="${BUILD_SUFFIX}${PROFILE_SUFFIX}" \
               KCFLAGS="-pipe"
           elif [ "${{ matrix.arch }}" = "arm64" ]; then
-            make ARCH=arm64 bindeb-pkg -j$(nproc) LOCALVERSION= \
+            make ARCH=arm64 bindeb-pkg -j$(nproc) LOCALVERSION="${BUILD_SUFFIX}${PROFILE_SUFFIX}" \
               KCFLAGS="-pipe"
           else
-            make bindeb-pkg -j$(nproc) LOCALVERSION= \
+            make bindeb-pkg -j$(nproc) LOCALVERSION="${BUILD_SUFFIX}${PROFILE_SUFFIX}" \
               KCFLAGS="-pipe"
           fi
           BUILD_END=$(date +%s)
@@ -710,7 +734,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ env.RELEASE_TAG }}"
-          curl -sf \
+          curl -sf --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 \
             -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             -H "Accept: application/vnd.github.v3+json" \
             "https://api.github.com/repos/${{ github.repository }}/releases/tags/${TAG}" > "$RUNNER_TEMP/release.json"
@@ -740,7 +764,7 @@ jobs:
               --release "$RUNNER_TEMP/release.json" \
               --default-body "$RUNNER_TEMP/default-release-body.txt" > "$RUNNER_TEMP/release-body.txt"
 
-            curl -sf -X PATCH \
+            curl -sf --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -X PATCH \
               -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
               -H "Accept: application/vnd.github.v3+json" \
               "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}" \
@@ -748,7 +772,7 @@ jobs:
             echo "已验证资源并更新当前构建记录；旧资源保持可用"
 
       - name: 🧹 清理旧 ccache 缓存条目
-        if: always() && inputs.publish == true
+        if: success() && inputs.publish == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
