@@ -21,13 +21,13 @@ $content = Get-Content $ConfigPath -Raw
 # Normalize line endings for reliable regex matching
 $content = $content -replace "`r`n", "`n"
 
-# Helper: enable an option
-function Enable-Option([ref]$Content, [string]$Opt, [string]$Val = "y") {
+# Helper: enable an option (use -Optional for version-dependent/removed symbols)
+function Enable-Option([ref]$Content, [string]$Opt, [string]$Val = "y", [switch]$Optional) {
     $escaped = [regex]::Escape($Opt)
     $pattern = "(?m)^(# ${escaped} is not set|${escaped}=.*)$"
     if ($Content.Value -match $pattern) {
         $Content.Value = $Content.Value -replace $pattern, "${Opt}=${Val}"
-    } else {
+    } elseif (-not $Optional) {
         Write-Warning "Option $Opt not found in config"
     }
 }
@@ -57,16 +57,17 @@ Enable-Option ([ref]$content) "CONFIG_NO_HZ_IDLE"
 Write-Host "  [*] Enable BPF_JIT_ALWAYS_ON"
 Enable-Option ([ref]$content) "CONFIG_BPF_JIT_ALWAYS_ON"
 
-# 4. ZSWAP enabled by default
-Write-Host "  [*] Enable ZSWAP_DEFAULT_ON"
+# 4. ZSWAP enabled by default (exclusive loads optional on newer kernels)
+Write-Host "  [*] Enable ZSWAP_DEFAULT_ON (and optional ZSWAP_EXCLUSIVE_LOADS_DEFAULT_ON)"
 Enable-Option ([ref]$content) "CONFIG_ZSWAP_DEFAULT_ON"
+Enable-Option ([ref]$content) "CONFIG_ZSWAP_EXCLUSIVE_LOADS_DEFAULT_ON" -Optional
 
 # 5. Page pool stats (XDP/network monitoring)
 Write-Host "  [*] Enable PAGE_POOL_STATS"
 Enable-Option ([ref]$content) "CONFIG_PAGE_POOL_STATS"
 
-# 5b. Built-in VPS networking, congestion control, socket diagnostics & eBPF TC
-Write-Host "  [*] Enable built-in CUBIC, VIRTIO/VIRTIO_NET, TUN, INET_*_DIAG, NET_SCH_INGRESS, NET_CLS/ACT_BPF"
+# 5b. Built-in VPS networking, congestion control, socket diagnostics, netfilter & eBPF TC
+Write-Host "  [*] Enable built-in CUBIC, VIRTIO/VIRTIO_NET, TUN, INET_*_DIAG, NETFILTER_NETLINK, NET_SCH_INGRESS, NET_CLS/ACT_BPF"
 Enable-Option ([ref]$content) "CONFIG_TCP_CONG_CUBIC"
 Enable-Option ([ref]$content) "CONFIG_VIRTIO"
 Enable-Option ([ref]$content) "CONFIG_VIRTIO_PCI"
@@ -77,6 +78,7 @@ Enable-Option ([ref]$content) "CONFIG_TUN"
 Enable-Option ([ref]$content) "CONFIG_INET_DIAG"
 Enable-Option ([ref]$content) "CONFIG_INET_TCP_DIAG"
 Enable-Option ([ref]$content) "CONFIG_INET_UDP_DIAG"
+Enable-Option ([ref]$content) "CONFIG_NETFILTER_NETLINK"
 Enable-Option ([ref]$content) "CONFIG_NET_SCH_INGRESS"
 Enable-Option ([ref]$content) "CONFIG_NET_CLS_BPF"
 Enable-Option ([ref]$content) "CONFIG_NET_ACT_BPF"
@@ -88,7 +90,27 @@ Enable-Option ([ref]$content) "CONFIG_ZRAM_DEF_COMP_ZSTD"
 $content = $content -replace 'CONFIG_ZRAM_DEF_COMP="lzo-rle"', 'CONFIG_ZRAM_DEF_COMP="zstd"'
 
 # 7. Microcode: kernel 7.0 merged Intel/AMD into unified CONFIG_MICROCODE
-# CONFIG_MICROCODE_AMD is no longer a separate option; no action needed
+Write-Host "  [*] Enable unified CPU microcode loading (CONFIG_MICROCODE)"
+Enable-Option ([ref]$content) "CONFIG_MICROCODE"
+
+# 8. Additional VPS runtime, scheduler, module & network offload optimizations synced with build.yml
+Write-Host "  [*] Enable RCU_NOCB_CPU_DEFAULT_ALL, TEO/HALTPOLL cpuidle, ZSTD modules, TLS/MPTCP/XDP, SCHED_CLASS_EXT"
+Enable-Option ([ref]$content) "CONFIG_RCU_NOCB_CPU_DEFAULT_ALL"
+Enable-Option ([ref]$content) "CONFIG_CPU_IDLE_GOV_TEO"
+Enable-Option ([ref]$content) "CONFIG_HALTPOLL_CPUIDLE"
+Enable-Option ([ref]$content) "CONFIG_MODULE_COMPRESS"
+Enable-Option ([ref]$content) "CONFIG_MODULE_COMPRESS_ZSTD"
+Disable-Option ([ref]$content) "CONFIG_MODULE_COMPRESS_NONE"
+Enable-Option ([ref]$content) "CONFIG_TLS" "m"
+Enable-Option ([ref]$content) "CONFIG_TLS_DEVICE"
+Enable-Option ([ref]$content) "CONFIG_MPTCP"
+Enable-Option ([ref]$content) "CONFIG_XDP_SOCKETS"
+Enable-Option ([ref]$content) "CONFIG_SCHED_CLASS_EXT"
+Enable-Option ([ref]$content) "CONFIG_TCP_AO" -Optional
+
+# Note: CONFIG_DEBUG_INFO_BTF and CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
+# remain intentionally managed by .github/workflows/build.yml (which pairs them
+# with the workflow-installed pahole toolchain) rather than forced locally.
 
 Write-Host "`n=== DISABLE VPS-UNNECESSARY SUBSYSTEMS ==="
 
